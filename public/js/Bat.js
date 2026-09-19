@@ -66,7 +66,7 @@ export class Bat {
     return this.#instance;
   }
 
-  checkSwing(ball, speed) {
+  checkSwing(ball, speed, swingData) {
     console.log("Bat speed: " + speed);
 
     if (!this.#canSwing) {
@@ -86,7 +86,7 @@ export class Bat {
 
     ball.hit = true;
 
-    this.changeVelocity(ball, speed);
+    this.changeVelocity(ball, speed, swingData);
   }
 
   #hit(ball) {
@@ -116,52 +116,71 @@ export class Bat {
     this.#resetBatMesh();
   }
 
-  changeVelocity(ball, speed) {
-    //batface normal
-    const normal = new THREE.Vector3(0, 0, 1);
+  changeVelocity(ball, speed, swingData) {
+    //based on crossbat shot or not
+    if (swingData.shotType) {
+      //do stuff
 
-    normal.applyEuler(this.#batMesh.rotation).normalize(); //rotate bat
-    console.log(
-      "bat rotation.x (deg):",
-      THREE.MathUtils.radToDeg(this.#batMesh.rotation.x),
-    );
-    console.log("bat normal at contact:", normal);
-    console.log("incoming ball.vz at contact:", ball.vz);
-    //get incoming velocity of ball
-    const incomingV = new THREE.Vector3(
-      ball.vx || 0,
-      (ball.vy || 0) * 0.25,
-      ball.vz || ball.speed || 0,
-    );
+      // Inject strong horizontal velocity (X) based on wrist roll direction
+      const swingPower = Math.min(speed / this.#MAX_SPEED, 1.0);
+      const exitMagnitude =
+        Math.abs(ball.speed) * 0.35 +
+        swingPower * 17 * this.#hitZone.timingMultiplier;
 
-    //refect incoming velocity
-    const reflectedV = incomingV.reflect(normal);
+      // Horizontal direction: positive alpha goes offside, negative goes legside
+      const sideSign = Math.sign(swingData.impactOrientation.alpha) || 1;
+      // Flatten forward pitch velocity (Z) slightly and add upward loft (Y) if hit hard
+      // Set absolute directional velocities
+      ball.vx = sideSign * exitMagnitude * 0.8; // Strong lateral exit speed (cut/pull)
+      ball.vy = Math.max(swingData.batAcceleration * 0.2, 3.0); // Upward loft
+      ball.vz = exitMagnitude * 0.3; // Less forward speed down the pitch
+    } else {
+      //batface normal
+      const normal = new THREE.Vector3(0, 0, 1);
 
-    const swingPower = Math.min(speed / this.#MAX_SPEED, 1.0);
+      normal.applyEuler(this.#batMesh.rotation).normalize(); //rotate bat
+      console.log(
+        "bat rotation.x (deg):",
+        THREE.MathUtils.radToDeg(this.#batMesh.rotation.x),
+      );
+      console.log("bat normal at contact:", normal);
+      console.log("incoming ball.vz at contact:", ball.vz);
+      //get incoming velocity of ball
+      const incomingV = new THREE.Vector3(
+        ball.vx || 0,
+        (ball.vy || 0) * 0.25,
+        ball.vz || ball.speed || 0,
+      );
 
-    // 2. Calculate the base forward power.
-    // We absorb 35% of the incoming bowler's speed, and add the bat's forward muscle.
-    const incomingPaceAbsorbed = Math.abs(ball.speed) * 0.35;
-    const forwardMuscle = swingPower * 17 * this.#hitZone.timingMultiplier; // Max forward contribution from swing
-    const exitMagnitude = incomingPaceAbsorbed + forwardMuscle;
+      //refect incoming velocity
+      const reflectedV = incomingV.reflect(normal);
 
-    // Keep the reflected 3D direction, but scale its magnitude by our power
-    reflectedV.normalize().multiplyScalar(exitMagnitude);
+      const swingPower = Math.min(speed / this.#MAX_SPEED, 1.0);
 
-    console.log(
-      "contact local x/y:",
-      this.#lastContactPoint.x,
-      this.#lastContactPoint.y,
-    );
+      // Calculate the base forward power.
+      // We absorb 35% of the incoming bowler's speed, and add the bat's forward muscle.
+      const incomingPaceAbsorbed = Math.abs(ball.speed) * 0.35;
+      const forwardMuscle = swingPower * 17 * this.#hitZone.timingMultiplier; // Max forward contribution from swing
+      const exitMagnitude = incomingPaceAbsorbed + forwardMuscle;
 
-    //contact points
-    reflectedV.y += this.#lastContactPoint.y * 4;
-    reflectedV.x += this.#lastContactPoint.x * 0.3;
+      // Keep the reflected 3D direction, but scale its magnitude by our power
+      reflectedV.normalize().multiplyScalar(exitMagnitude);
 
-    // 4. Assign vectors (Assuming your bowler drives down negative Z, hit must be positive Z)
-    ball.vx = reflectedV.x;
-    ball.vy = reflectedV.y; // Scale height purely on how hard the phone is swung
-    ball.vz = reflectedV.z; // Sells the distance down the ground
+      console.log(
+        "contact local x/y: ",
+        this.#lastContactPoint.x,
+        this.#lastContactPoint.y,
+      );
+
+      //contact points
+      reflectedV.y += this.#lastContactPoint.y * 4;
+      reflectedV.x += this.#lastContactPoint.x * 0.3;
+
+      // 4. Assign vectors (Assuming your bowler drives down negative Z, hit must be positive Z)
+      ball.vx = reflectedV.x;
+      ball.vy = reflectedV.y; // Scale height purely on how hard the phone is swung
+      ball.vz = reflectedV.z; // Sells the distance down the ground
+    }
   }
 
   #resetBatMesh() {

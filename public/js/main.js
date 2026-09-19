@@ -105,7 +105,7 @@ socket.on("swing", (data) => {
     return;
   }
 
-  const { batAcceleration, impactOrientation } = data;
+  const { batAcceleration, shotType, impactOrientation } = data;
 
   // Optional: Update the 3D Bat instance's rotation to match the exact impact snapshot
   // before checking collision physics
@@ -114,7 +114,7 @@ socket.on("swing", (data) => {
   }
 
   // Trigger physics collision check using peak acceleration & 3D bat face normal
-  Bat.instance.checkSwing(Ball.instance, batAcceleration);
+  Bat.instance.checkSwing(Ball.instance, batAcceleration, data);
 });
 
 function resetGame() {

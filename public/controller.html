@@ -96,9 +96,15 @@
           let deltaGamma =
             peakSample.orientation.gamma - preSwingBaseline.gamma;
 
+          //figure out if shot is crossbat or straight bat
+          // Determine cross-bat using relative deviations
+          let isCrossBat =
+            Math.abs(deltaGamma) > 100 || Math.abs(deltaBeta) > 100;
+
           // Send impulse trigger along with relative orientation snapshot at impact
           socket.emit("swing", {
             batAcceleration: peakSample.acc,
+            shotType: isCrossBat,
             impactOrientation: {
               alpha: deltaAlpha,
               beta: deltaBeta,
