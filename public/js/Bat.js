@@ -20,7 +20,7 @@ export class Bat {
     if (key != Bat.#key) {
       throw new Error("Use Bat.getInstance()!");
     }
-    const geometry = new THREE.BoxGeometry(2.5, 1.8, windowLength + 1);
+    const geometry = new THREE.BoxGeometry(5, 1.8, windowLength + 1);
     const material = new THREE.MeshBasicMaterial({
       visible: true, // Keep invisible (or set wireframe: true while debugging)
       wireframe: true,
@@ -46,20 +46,19 @@ export class Bat {
   }
 
   updateRotationData(phoneData) {
-    // phoneData.alpha and phoneData.beta are now clean relative deltas around 0°
-    let yaw = (phoneData.alpha || 0) * 0.3;
-    let pitch = (phoneData.beta || 0) * 0.3;
+    let yRotation = (phoneData.alpha || 0) * 0.3;
+    let xRotation = (phoneData.gamma || 0) * 0.3;
 
     const maxTiltDeg = 40; // Clamps max bat face opening/closing
-    yaw = THREE.MathUtils.clamp(yaw, -maxTiltDeg, maxTiltDeg);
-    pitch = THREE.MathUtils.clamp(pitch, -maxTiltDeg, maxTiltDeg);
+    yRotation = THREE.MathUtils.clamp(yRotation, -maxTiltDeg, maxTiltDeg);
+    xRotation = THREE.MathUtils.clamp(xRotation, -maxTiltDeg, maxTiltDeg);
 
     //reset bat mesh pos before rotating
     this.#resetBatMesh();
 
-    // Apply clean relative rotation to the 3D bat plane
-    this.#batMesh.rotation.x = THREE.MathUtils.degToRad(-pitch);
-    this.#batMesh.rotation.y = THREE.MathUtils.degToRad(yaw);
+    // Apply  relative rotation to the 3D bat plane
+    this.#batMesh.rotation.x = THREE.MathUtils.degToRad(-xRotation);
+    this.#batMesh.rotation.y = THREE.MathUtils.degToRad(yRotation);
   }
 
   static get instance() {
@@ -90,12 +89,12 @@ export class Bat {
   }
 
   #hit(ball) {
-    // 1. Create a 3D bounding box around your wide collision mesh
+    // Create a 3D bounding box around your wide collision mesh
     const batBox = new THREE.Box3().setFromObject(this.#batMesh);
 
     const ballBox = new THREE.Box3().setFromObject(ball.mesh);
 
-    // 3. Check for 3D spatial overlap
+    // Check for 3D spatial overlap
     const isContact = batBox.intersectsBox(ballBox);
 
     if (!isContact) {
@@ -176,7 +175,7 @@ export class Bat {
       reflectedV.y += this.#lastContactPoint.y * 4;
       reflectedV.x += this.#lastContactPoint.x * 0.3;
 
-      // 4. Assign vectors (Assuming your bowler drives down negative Z, hit must be positive Z)
+      //Assign vectors
       ball.vx = reflectedV.x;
       ball.vy = reflectedV.y; // Scale height purely on how hard the phone is swung
       ball.vz = reflectedV.z; // Sells the distance down the ground
