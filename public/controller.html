@@ -16,6 +16,15 @@
       const SWING_COOLDOWN_MS = 400;
       let inCoolDown = false;
 
+      // ADDED: calibration state. This is the reference pose ("neutral stance")
+      // that everything else gets measured relative to, instead of an
+      // arbitrary game-assumed zero.
+      let calibratedNeutral = null; // { alpha, beta, gamma } once calibrated
+      let isCalibrated = false;
+      let calibrationSamples = []; // used to average a short window at calibration time
+      const CALIBRATION_COLLECTION_MS = 500; // how long to sample while calibrating
+      let isCalibrating = false;
+
       function startSensors() {
         if (sensorsStarted) return;
         sensorsStarted = true;
@@ -26,6 +35,12 @@
             beta: event.beta || 0,
             gamma: event.gamma || 0,
           };
+
+          // ADDED: while calibrating, collect samples to average instead of
+          // doing anything else with this tick.
+          if (isCalibrating) {
+            calibrationSamples.push({ ...latestOrientation });
+          }
 
           // Store pre-swing stance orientations in a ring buffer
           if (!isSwinging) {
@@ -43,9 +58,36 @@
             " gamma: " +
             latestOrientation.gamma.toFixed(1);
 
-          // Continuously stream orientation so the 3D bat mirrors the phone face live
-          socket.emit("orientation", latestOrientation);
+          // CHANGED: previously this always emitted raw absolute orientation.
+          // Now, once calibrated, we emit the orientation relative to the
+          // calibrated neutral pose, so the live bat mirrors your real stance
+          // instead of the game's assumed flat/forward zero.
+          // Before calibration, we fall back to raw values (old behavior)
+          // so nothing breaks if the player hasn't calibrated yet.
+          if (isCalibrated) {
+            const liveDelta = {
+              alpha: normalizeAngle(
+                latestOrientation.alpha - calibratedNeutral.alpha,
+              ),
+              beta: normalizeAngle(
+                latestOrientation.beta - calibratedNeutral.beta,
+              ),
+              gamma: normalizeAngle(
+                latestOrientation.gamma - calibratedNeutral.gamma,
+              ),
+            };
+            socket.emit("orientation", liveDelta);
+          } else {
+            socket.emit("orientation", latestOrientation);
+          }
         });
+      }
+
+      // ADDED: keeps angle differences in the -180..180 range, same logic
+      // you already use inline for deltaAlpha/deltaBeta below, pulled out
+      // so calibration and swing code can both use it.
+      function normalizeAngle(angle) {
+        return ((angle + 180) % 360) - 180;
       }
 
       window.addEventListener("devicemotion", (event) => {
@@ -66,9 +108,13 @@
 
         isSwinging = true;
 
-        // Grab the baseline pose right before the acceleration spike occurred
-        const preSwingBaseline =
-          idleOrientationBuffer.length > 0
+        // CHANGED: reference point for swing deltas is now the live-calibrated
+        // neutral pose when available, instead of just the pre-swing idle
+        // buffer. Falls back to the old idle-buffer behavior if the player
+        // hasn't calibrated yet, so nothing breaks.
+        const preSwingBaseline = isCalibrated
+          ? calibratedNeutral
+          : idleOrientationBuffer.length > 0
             ? idleOrientationBuffer[0]
             : { ...latestOrientation };
 
@@ -98,8 +144,8 @@
 
           //figure out if shot is crossbat or straight bat
           // Determine cross-bat using relative deviations
-          let isCrossBat =
-            Math.abs(deltaGamma) > 100 || Math.abs(deltaBeta) > 100;
+          let isCrossBat = Math.abs(deltaAlpha) > 100;
+          //Math.abs(deltaGamma) > 100 || Math.abs(deltaBeta) > 100
 
           // Send impulse trigger along with relative orientation snapshot at impact
           socket.emit("swing", {
@@ -122,8 +168,56 @@
         }, SWING_COLLECTION_MS);
       });
 
+      // CHANGED: calibrate() now actually captures a neutral pose locally,
+      // in addition to whatever the "calibrate" socket event was already
+      // doing server-side. Hold your real batting stance still, then press
+      // the button — it samples for CALIBRATION_COLLECTION_MS and averages.
       function calibrate() {
-        socket.emit("calibrate");
+        if (isCalibrating) return; // ADDED: guard against double-triggering
+
+        isCalibrating = true;
+        calibrationSamples = [];
+
+        document.getElementById("calibration-status").innerHTML =
+          "Calibrating... hold your stance still";
+
+        setTimeout(() => {
+          isCalibrating = false;
+
+          if (calibrationSamples.length === 0) {
+            document.getElementById("calibration-status").innerHTML =
+              "Calibration failed — no sensor data. Try again.";
+            return;
+          }
+
+          // Average the collected samples for a stable reference point,
+          // rather than trusting a single noisy instantaneous reading.
+          const sum = calibrationSamples.reduce(
+            (acc, s) => ({
+              alpha: acc.alpha + s.alpha,
+              beta: acc.beta + s.beta,
+              gamma: acc.gamma + s.gamma,
+            }),
+            { alpha: 0, beta: 0, gamma: 0 },
+          );
+          const n = calibrationSamples.length;
+          calibratedNeutral = {
+            alpha: sum.alpha / n,
+            beta: sum.beta / n,
+            gamma: sum.gamma / n,
+          };
+          isCalibrated = true;
+
+          document.getElementById("calibration-status").innerHTML =
+            "Calibrated — neutral alpha: " +
+            calibratedNeutral.alpha.toFixed(1) +
+            " beta: " +
+            calibratedNeutral.beta.toFixed(1) +
+            " gamma: " +
+            calibratedNeutral.gamma.toFixed(1);
+
+          socket.emit("calibrate"); // unchanged: original server-side signal kept
+        }, CALIBRATION_COLLECTION_MS);
       }
     </script>
   </head>
@@ -134,5 +228,9 @@
     <button onclick="calibrate()">Calibrate Offsets</button>
     <div id="output">Waiting for sensor...</div>
     <div id="acceleration">Acceleration: Waiting...</div>
+    <!-- ADDED: shows calibration status/result on-screen, since you can't see console logs on mobile -->
+    <div id="calibration-status">
+      Not calibrated yet — hold your stance and press Calibrate
+    </div>
   </body>
 </html>
