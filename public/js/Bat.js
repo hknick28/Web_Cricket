@@ -3,7 +3,6 @@ import { Timing, windowLength } from "./Constants.js";
 
 export class Bat {
   static #key = "bat";
-
   static #instance = new Bat(Bat.#key);
 
   #canSwing;
@@ -13,30 +12,30 @@ export class Bat {
   #MIN_SPEED = 25;
 
   #lastContactPoint;
-
   #batMesh;
+  #activeSwingTimer = null;
 
   constructor(key) {
     if (key != Bat.#key) {
       throw new Error("Use Bat.getInstance()!");
     }
-    const geometry = new THREE.BoxGeometry(5, 1.8, windowLength + 1);
+    // Slightly deeper Z collision box (windowLength + 2.2) to absorb ~70ms camera latency
+    const geometry = new THREE.BoxGeometry(5, 2.0, windowLength + 2.2);
     const material = new THREE.MeshBasicMaterial({
-      visible: true, // Keep invisible (or set wireframe: true while debugging)
+      visible: true, // Set to false when done debugging
       wireframe: true,
     });
 
     this.#batMesh = new THREE.Mesh(geometry, material);
     this.#batMesh.position.set(0, 0.9, battingPopping - 1.2);
 
-    // Inside Bat constructor / initialization method:
-    const dir = new THREE.Vector3(0, 0, -1); // Default pointing down pitch toward bowler
-    const origin = new THREE.Vector3(0, 0, 0); // Center of bat mesh
-    const length = 2; // Length of arrow in meters
-    const hex = 0xffff00; // Bright yellow
+    const dir = new THREE.Vector3(0, 0, -1);
+    const origin = new THREE.Vector3(0, 0, 0);
+    const length = 2;
+    const hex = 0xffff00;
 
     this.arrowHelper = new THREE.ArrowHelper(dir, origin, length, hex);
-    this.#batMesh.add(this.arrowHelper); // Attach to bat mesh so it transforms together
+    this.#batMesh.add(this.arrowHelper);
 
     this.reset();
   }
@@ -46,17 +45,15 @@ export class Bat {
   }
 
   updateRotationData(phoneData) {
-    let yRotation = (phoneData.alpha || 0) * 0.3;
+    let yRotation = (phoneData.alpha || 0) * 0.35;
     let xRotation = (phoneData.gamma || 0) * 0.3;
 
-    const maxTiltDeg = 40; // Clamps max bat face opening/closing
+    const maxTiltDeg = 45;
     yRotation = THREE.MathUtils.clamp(yRotation, -maxTiltDeg, maxTiltDeg);
     xRotation = THREE.MathUtils.clamp(xRotation, -maxTiltDeg, maxTiltDeg);
 
-    //reset bat mesh pos before rotating
     this.#resetBatMesh();
 
-    // Apply  relative rotation to the 3D bat plane
     this.#batMesh.rotation.x = THREE.MathUtils.degToRad(-xRotation);
     this.#batMesh.rotation.y = THREE.MathUtils.degToRad(yRotation);
   }
@@ -66,43 +63,78 @@ export class Bat {
   }
 
   checkSwing(ball, speed, swingData) {
-    console.log("Bat speed: " + speed);
+    console.log("Bat speed:", speed, "Data:", swingData);
 
-    if (!this.#canSwing) {
-      console.log("Cannot swing again!");
+    if (!this.#canSwing || ball.hit) {
+      console.log("Cannot swing again on this ball!");
       return;
     }
-    this.#canSwing = false;
+
+    // Check immediate contact first
+    if (this.#tryConnect(ball, speed, swingData)) {
+      return;
+    }
+
+    // If swung slightly early (ball is approaching the hitting zone), keep the bat
+    // "live" for 180ms so the swing sweeps through the ball instead of whiffing on 1 frame.
+    if (this.#activeSwingTimer) clearInterval(this.#activeSwingTimer);
+
+    const swingStartTime = performance.now();
+    const ACTIVE_SWING_WINDOW_MS = 180;
+
+    this.#activeSwingTimer = setInterval(() => {
+      const elapsed = performance.now() - swingStartTime;
+
+      if (!this.#canSwing || ball.hit || elapsed > ACTIVE_SWING_WINDOW_MS) {
+        clearInterval(this.#activeSwingTimer);
+        this.#activeSwingTimer = null;
+        if (!ball.hit && elapsed > ACTIVE_SWING_WINDOW_MS) {
+          console.log("MISSED! (Swing window expired)");
+        }
+        return;
+      }
+
+      this.#tryConnect(ball, speed, swingData);
+    }, 10);
+  }
+
+  #tryConnect(ball, speed, swingData) {
     if (!this.#hit(ball)) {
-      return;
+      return false;
     }
-    // Determine timing zone based on ball's z at contact
+
+    // Lock out further hits ONLY once contact is actually made!
+    this.#canSwing = false;
+    if (this.#activeSwingTimer) {
+      clearInterval(this.#activeSwingTimer);
+      this.#activeSwingTimer = null;
+    }
+
     this.#hitZone = Timing.PERFECT.checkBounds(ball.z)
       ? Timing.PERFECT
       : Timing.EARLY.checkBounds(ball.z)
         ? Timing.EARLY
         : Timing.NONE;
 
-    ball.hit = true;
+    // Fallback multiplier so a valid box hit never multiplies by 0
+    const timingMult = this.#hitZone?.timingMultiplier || 0.85;
 
-    this.changeVelocity(ball, speed, swingData);
+    ball.hit = true;
+    this.changeVelocity(ball, speed, swingData, timingMult);
+    return true;
   }
 
   #hit(ball) {
-    // Create a 3D bounding box around your wide collision mesh
     const batBox = new THREE.Box3().setFromObject(this.#batMesh);
-
     const ballBox = new THREE.Box3().setFromObject(ball.mesh);
 
-    // Check for 3D spatial overlap
     const isContact = batBox.intersectsBox(ballBox);
-
     if (!isContact) {
-      console.log("MISSED!");
       return false;
     }
+
     const localPoint = this.#batMesh.worldToLocal(ball.mesh.position.clone());
-    this.#lastContactPoint = localPoint; // store for changeVelocity to use
+    this.#lastContactPoint = localPoint;
 
     console.log("HIT!");
     return true;
@@ -111,75 +143,73 @@ export class Bat {
   reset() {
     this.#hitZone = Timing.NONE;
     this.#canSwing = true;
-    this.#lastContactPoint = 0;
+    this.#lastContactPoint = new THREE.Vector3(0, 0, 0);
+    if (this.#activeSwingTimer) {
+      clearInterval(this.#activeSwingTimer);
+      this.#activeSwingTimer = null;
+    }
     this.#resetBatMesh();
   }
 
-  changeVelocity(ball, speed, swingData) {
-    //based on crossbat shot or not
-    if (swingData.shotType) {
-      //do stuff
+  changeVelocity(ball, speed, swingData, timingMult = 1.0) {
+    const clampedSpeed = THREE.MathUtils.clamp(
+      speed,
+      this.#MIN_SPEED,
+      this.#MAX_SPEED,
+    );
+    const swingPower = clampedSpeed / this.#MAX_SPEED;
 
-      // Inject strong horizontal velocity (X) based on wrist roll direction
-      const swingPower = Math.min(speed / this.#MAX_SPEED, 1.0);
-      const exitMagnitude =
-        Math.abs(ball.speed) * 0.35 +
-        swingPower * 17 * this.#hitZone.timingMultiplier;
-
-      // Horizontal direction: positive alpha goes offside, negative goes legside
-      const sideSign = Math.sign(swingData.impactOrientation.alpha) || 1;
-      // Flatten forward pitch velocity (Z) slightly and add upward loft (Y) if hit hard
-      // Set absolute directional velocities
-      ball.vx = sideSign * exitMagnitude * 0.8; // Strong lateral exit speed (cut/pull)
-      ball.vy = Math.max(swingData.batAcceleration * 0.2, 3.0); // Upward loft
-      ball.vz = exitMagnitude * 0.3; // Less forward speed down the pitch
-    } else {
-      //batface normal
-      const normal = new THREE.Vector3(0, 0, 1);
-
-      normal.applyEuler(this.#batMesh.rotation).normalize(); //rotate bat
-      console.log(
-        "bat rotation.x (deg):",
-        THREE.MathUtils.radToDeg(this.#batMesh.rotation.x),
-      );
-      console.log("bat normal at contact:", normal);
-      console.log("incoming ball.vz at contact:", ball.vz);
-      //get incoming velocity of ball
-      const incomingV = new THREE.Vector3(
-        ball.vx || 0,
-        (ball.vy || 0) * 0.25,
-        ball.vz || ball.speed || 0,
-      );
-
-      //refect incoming velocity
-      const reflectedV = incomingV.reflect(normal);
-
-      const swingPower = Math.min(speed / this.#MAX_SPEED, 1.0);
-
-      // Calculate the base forward power.
-      // We absorb 35% of the incoming bowler's speed, and add the bat's forward muscle.
-      const incomingPaceAbsorbed = Math.abs(ball.speed) * 0.35;
-      const forwardMuscle = swingPower * 17 * this.#hitZone.timingMultiplier; // Max forward contribution from swing
-      const exitMagnitude = incomingPaceAbsorbed + forwardMuscle;
-
-      // Keep the reflected 3D direction, but scale its magnitude by our power
-      reflectedV.normalize().multiplyScalar(exitMagnitude);
-
-      console.log(
-        "contact local x/y: ",
-        this.#lastContactPoint.x,
-        this.#lastContactPoint.y,
-      );
-
-      //contact points
-      reflectedV.y += this.#lastContactPoint.y * 4;
-      reflectedV.x += this.#lastContactPoint.x * 0.3;
-
-      //Assign vectors
-      ball.vx = reflectedV.x;
-      ball.vy = reflectedV.y; // Scale height purely on how hard the phone is swung
-      ball.vz = reflectedV.z; // Sells the distance down the ground
+    // 1. Defensive Block (soft hands dead-bat)
+    if (swingData.isDefensiveBlock) {
+      ball.vx = (swingData.impactOrientation?.alpha || 0) * 0.03;
+      ball.vy = 1.5;
+      ball.vz = -Math.max(2.5, Math.abs(ball.speed) * 0.15);
+      return;
     }
+
+    // 2. Cross-bat shot (Pull / Cut)
+    if (swingData.shotType) {
+      const exitMagnitude =
+        Math.abs(ball.speed) * 0.35 + swingPower * 18 * timingMult;
+
+      const sideSign = Math.sign(swingData.impactOrientation.alpha) || 1;
+      ball.vx = sideSign * exitMagnitude * 0.85;
+      ball.vy = swingData.isLofted
+        ? Math.max(swingPower * 14, 7.5)
+        : Math.max(swingData.batAcceleration * 0.12, 2.5);
+      ball.vz = -exitMagnitude * 0.35;
+      return;
+    }
+
+    // 3. Straight-bat shot (Drive / Lofted Drive)
+    const normal = new THREE.Vector3(0, 0, 1);
+    normal.applyEuler(this.#batMesh.rotation).normalize();
+
+    const incomingV = new THREE.Vector3(
+      ball.vx || 0,
+      (ball.vy || 0) * 0.25,
+      ball.vz || ball.speed || 0,
+    );
+
+    const reflectedV = incomingV.reflect(normal);
+
+    const incomingPaceAbsorbed = Math.abs(ball.speed) * 0.35;
+    const forwardMuscle = swingPower * 18 * timingMult;
+    const exitMagnitude = incomingPaceAbsorbed + forwardMuscle;
+
+    reflectedV.normalize().multiplyScalar(exitMagnitude);
+
+    reflectedV.y += this.#lastContactPoint.y * 4;
+    reflectedV.x += this.#lastContactPoint.x * 0.3;
+
+    // Add extra elevation if the player swung upward into a lofted drive
+    if (swingData.isLofted) {
+      reflectedV.y = Math.max(reflectedV.y + 5.5, 7.0);
+    }
+
+    ball.vx = reflectedV.x;
+    ball.vy = reflectedV.y;
+    ball.vz = reflectedV.z;
   }
 
   #resetBatMesh() {

@@ -93,7 +93,7 @@
         width: 100%;
         height: 100%;
         object-fit: cover;
-        transform: scaleX(-1); /* Mirror mode */
+        transform: scaleX(-1);
       }
       #camera {
         transition: opacity 0.4s ease;
@@ -190,7 +190,6 @@
 
       const socket = io();
 
-      // --- Core Game & Socket State ---
       let latestOrientation = { alpha: 0, beta: 0, gamma: 0 };
       let idleOrientationBuffer = [];
       let isSwinging = false;
@@ -198,18 +197,15 @@
       let cameraStarted = false;
       let inCoolDown = false;
 
-      // Calibration State
       let calibratedNeutral = null;
       let isCalibrated = false;
       let calibrationSamples = [];
       let isCalibrating = false;
       let autoCalibrateTimerMs = 0;
 
-      // Batting Stance & Swing Phase State
       let isLeftHanded = false;
-      let swingPhase = "IDLE"; // "IDLE" | "BACKLIFT" | "SWINGING" | "COOLDOWN"
+      let swingPhase = "IDLE";
 
-      // Vision & Smoothing State
       let poseLandmarker = null;
       let lastVideoTime = -1;
       let lastFrameTimestamp = 0;
@@ -220,22 +216,21 @@
       let smoothBeta = 0;
       let smoothGamma = 0;
       let prevHandCenter = null;
-      const handTrail = []; // Stores recent {x, y} points for glowing bat arc
+      const handTrail = [];
 
-      // --- Tuning Constants ---
-      const SWING_COLLECTION_MS = 65; // Snappy impact window
-      const SWING_COOLDOWN_MS = 400;
+      // Tuned to match Bat.js (#MIN_SPEED = 25, #MAX_SPEED = 100)
+      const SWING_COLLECTION_MS = 50;
+      const SWING_COOLDOWN_MS = 350;
       const CALIBRATION_COLLECTION_MS = 500;
-      const AUTO_CALIBRATE_HOLD_MS = 1400; // Hold still for 1.4s in green box to auto-lock
+      const AUTO_CALIBRATE_HOLD_MS = 1400;
 
-      const SMOOTHING_FACTOR = 0.65;
-      const SWING_SPEED_THRESHOLD = 18; // Attacking shot threshold
-      const BLOCK_SPEED_THRESHOLD = 8; // Soft defensive push threshold
-      const ANGULAR_ACCEL_SCALE = 0.085;
-      const ALPHA_SENSITIVITY = 95;
-      const BETA_SENSITIVITY = 95;
+      const SMOOTHING_FACTOR = 0.7;
+      const SWING_SPEED_THRESHOLD = 32; // Full attacking swing threshold
+      const BLOCK_SPEED_THRESHOLD = 18; // Intentional defensive push threshold (prevents idle misfires)
+      const ANGULAR_ACCEL_SCALE = 0.24; // Maps real swings into 35..100 range for Bat.js
+      const ALPHA_SENSITIVITY = 100;
+      const BETA_SENSITIVITY = 100;
 
-      // --- DOM References ---
       const video = document.getElementById("camera");
       const canvas = document.getElementById("overlay");
       const ctx = canvas.getContext("2d");
@@ -310,7 +305,6 @@
       function trackingLoop() {
         const now = performance.now();
 
-        // Update FPS badge once per second
         frameCounter++;
         if (now - lastFpsTimestamp >= 1000) {
           document.getElementById("fps-badge").innerText =
@@ -344,7 +338,6 @@
         requestAnimationFrame(trackingLoop);
       }
 
-      // --- Layer 1: Smart Framing & Auto-Calibration ---
       function evaluateFramingAndAutoCalibrate(landmarks, dtMs) {
         const ls = landmarks[11];
         const rs = landmarks[12];
@@ -382,7 +375,6 @@
             autoCalibrateTimerMs = 0;
             bannerEl.innerText = "Center yourself inside the stance box";
           } else {
-            // Check if hands are held relatively still for auto-calibration
             const handMove = prevHandCenter
               ? Math.hypot(
                   handCenter.x - prevHandCenter.x,
@@ -414,7 +406,6 @@
         return inBox;
       }
 
-      // --- Layer 2 & 3: Pose Math, Backlift Guard & Swing Detection ---
       function processPoseFrame(landmarks, dtMs) {
         const leftShoulder = landmarks[11];
         const rightShoulder = landmarks[12];
@@ -436,7 +427,6 @@
           y: (leftWrist.y + rightWrist.y) / 2,
         };
 
-        // Record trail points for HUD
         handTrail.push({
           x: handCenter.x * canvas.width,
           y: handCenter.y * canvas.height,
@@ -458,17 +448,14 @@
           ),
         );
 
-        // Virtual Beta (Vertical Pitch: positive = high backlift, negative = low drive)
         const verticalNorm = (shoulderCenter.y - handCenter.y) / torsoHeight;
         const rawBeta = verticalNorm * BETA_SENSITIVITY;
 
-        // Virtual Alpha (Horizontal Sweep: flipped automatically for left-handed batters)
         const handednessSign = isLeftHanded ? -1 : 1;
         const horizontalNorm =
           ((hipCenter.x - handCenter.x) / shoulderWidth) * handednessSign;
         const rawAlpha = horizontalNorm * ALPHA_SENSITIVITY;
 
-        // Virtual Gamma (Bat face roll / wrist angle)
         const wristDx = (rightWrist.x - leftWrist.x) * handednessSign;
         const wristDy = rightWrist.y - leftWrist.y;
         const rawGamma = (Math.atan2(wristDy, wristDx) * 180) / Math.PI;
@@ -536,7 +523,7 @@
 
       function handleMotionUpdate(acc, dBeta, dAlpha, currentOrientation) {
         document.getElementById("acceleration").innerText =
-          `Swing Speed: ${acc.toFixed(2)} | Phase: ${swingPhase}`;
+          `Swing Speed: ${acc.toFixed(1)} | Phase: ${swingPhase}`;
 
         if (isSwinging) {
           swingSamples.push({
@@ -552,7 +539,6 @@
           return;
         }
 
-        // Backlift Detection: hands rising high without triggering a false swing
         const relativeBeta = isCalibrated
           ? currentOrientation.beta - calibratedNeutral.beta
           : currentOrientation.beta;
@@ -560,23 +546,20 @@
         if (
           relativeBeta > 25 &&
           dBeta > 0.5 &&
-          acc < SWING_SPEED_THRESHOLD * 1.4
+          acc < SWING_SPEED_THRESHOLD * 1.3
         ) {
           swingPhase = "BACKLIFT";
           return;
         }
 
-        // Backlift Guard: only trigger swing if hands are moving downward into ball (dBeta < 0)
-        // OR sweeping fast horizontally across the body (cross-bat pull/cut)
         const isForwardOrHorizontalSwing =
-          dBeta < -0.5 || Math.abs(dAlpha) > 2.5;
+          dBeta < -0.8 || Math.abs(dAlpha) > 3.5;
 
         if (acc < BLOCK_SPEED_THRESHOLD || !isForwardOrHorizontalSwing) {
           if (swingPhase !== "BACKLIFT") swingPhase = "IDLE";
           return;
         }
 
-        // Trigger active swing collection window
         isSwinging = true;
         swingPhase = "SWINGING";
 
@@ -605,9 +588,8 @@
 
           const isCrossBat = Math.abs(deltaAlpha) > 85;
           const isDefensiveBlock = peakSample.acc < SWING_SPEED_THRESHOLD;
-          const isLofted = !isDefensiveBlock && peakSample.dBeta > 1.5;
+          const isLofted = !isDefensiveBlock && peakSample.dBeta > 2.0;
 
-          // Emit existing Socket.IO contract + enriched shot metadata
           socket.emit("swing", {
             batAcceleration: peakSample.acc,
             shotType: isCrossBat,
@@ -674,7 +656,6 @@
           };
           isCalibrated = true;
 
-          // Dim camera video so the arcade HUD graphics pop
           video.classList.add("dimmed");
           bannerEl.innerText = "LOCKED IN — Ready for delivery!";
           bannerEl.style.color = "#4ade80";
@@ -686,7 +667,6 @@
         }, CALIBRATION_COLLECTION_MS);
       }
 
-      // --- Layer 4: Arcade HUD Drawing & Shot Callouts ---
       function drawStanceBox(inBox, progressRatio) {
         const boxW = canvas.width * 0.48;
         const boxH = canvas.height * 0.78;
@@ -703,7 +683,6 @@
         ctx.strokeRect(boxX, boxY, boxW, boxH);
         ctx.setLineDash([]);
 
-        // Progress bar along top of stance box during auto-calibration
         if (!isCalibrated && progressRatio > 0) {
           ctx.fillStyle = "#4ade80";
           ctx.fillRect(boxX, boxY - 6, boxW * progressRatio, 4);
@@ -717,7 +696,6 @@
         );
         drawStanceBox(inBox, progress);
 
-        // Draw glowing bat swing trail
         if (handTrail.length > 1) {
           for (let i = 1; i < handTrail.length; i++) {
             const alpha = i / handTrail.length;
@@ -731,7 +709,6 @@
           }
         }
 
-        // Draw subtle joint markers & virtual bat handle bar
         const keyIndices = [11, 12, 13, 14, 15, 16, 23, 24];
         ctx.fillStyle = isCalibrated ? "rgba(74, 222, 128, 0.65)" : "#4ade80";
         for (const idx of keyIndices) {
@@ -747,7 +724,6 @@
           ctx.fill();
         }
 
-        // Highlight hands/bat grip
         ctx.strokeStyle = "#facc15";
         ctx.lineWidth = 4;
         ctx.beginPath();
@@ -763,7 +739,7 @@
       }
 
       function triggerShotHudFeedback(acc, isCrossBat, isLofted, isBlock) {
-        const powerPct = Math.min(100, Math.round((acc / 35) * 100));
+        const powerPct = Math.min(100, Math.round(acc));
         let label = "DRIVE";
         if (isBlock) label = "DEFENSIVE BLOCK";
         else if (isCrossBat)
