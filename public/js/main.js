@@ -1,17 +1,18 @@
-// main.js
-import { animate } from "./scene.js"; // runs the file AND gives you animateimport "./stump.js"; // defines Stump class
-import { Ball } from "./Ball.js"; // defines Ball class
+// public/js/main.js
+import { animate } from "./scene.js";
+import "./stump.js";
+import { Ball } from "./Ball.js";
 import { Bat } from "./Bat.js";
 import { currentGameState, game_state, setGameState } from "./appState.js";
 import "./scene.js";
 import { Player } from "./Player.js";
+import { ArcadeFeedback } from "./ArcadeFeedback.js";
 import {
   proccessDataSample,
   buildShotClusters,
   classifyShotNearestCluster,
 } from "./calibrationManager.js";
 
-//socket stuff
 export const socket = io();
 
 // Handle menu buttons
@@ -21,14 +22,12 @@ document.getElementById("startBtn")?.addEventListener("click", () => {
   document.getElementById("menuContainer").style.display = "none";
   document.getElementById("hudStatus").style.display = "none";
   document.getElementById("hudContainer").style.display = "flex";
-  Ball.instance.draw(); // create ball
+  Ball.instance.draw();
   animate();
 });
 
-// handle calibration button
 document.getElementById("calibrateBtn")?.addEventListener("click", () => {});
 
-// handle game over button
 document.getElementById("restartBtn")?.addEventListener("click", () => {
   console.log("Game restarted");
   resetGame();
@@ -36,7 +35,6 @@ document.getElementById("restartBtn")?.addEventListener("click", () => {
   document.getElementById("gameOverModal").style.display = "none";
 });
 
-// handle exit button
 document.getElementById("exitBtn")?.addEventListener("click", () => {
   console.log("Game exited");
   resetGame();
@@ -66,6 +64,7 @@ function calibrate() {
   betaOffset = latestBeta;
   alphaOffset = latestAlpha;
 }
+
 socket.on("calibrate", () => {
   calibrate();
 });
@@ -73,9 +72,7 @@ socket.on("calibrate", () => {
 socket.on("orientation", (data) => {
   const { alpha, beta, gamma } = data;
 
-  // Store offsets for main rotation display
   latestAlpha = alpha;
-
   latestGamma = gamma;
   latestBeta = beta;
 
@@ -84,36 +81,22 @@ socket.on("orientation", (data) => {
   phoneRotationData.gamma = gamma - gammaOffset;
 });
 
-// start loop here, after everything is loaded
 let swingEventCount = 0;
 
-// Swing for game
 socket.on("swing", (data) => {
   swingEventCount++;
   console.log(`🏏 Swing Event #${swingEventCount}:`, data);
-  console.log(
-    "impactOrientation → alpha:",
-    data.impactOrientation?.alpha,
-    "beta:",
-    data.impactOrientation?.beta,
-    "gamma:",
-    data.impactOrientation?.gamma,
-  );
 
-  // Ignore swings if not in active gameplay mode
   if (currentGameState !== game_state.PLAYING) {
     return;
   }
 
   const { batAcceleration, shotType, impactOrientation } = data;
 
-  // Optional: Update the 3D Bat instance's rotation to match the exact impact snapshot
-  // before checking collision physics
   if (impactOrientation) {
     Bat.instance.updateRotationData(impactOrientation);
   }
 
-  // Trigger physics collision check using peak acceleration & 3D bat face normal
   Bat.instance.checkSwing(Ball.instance, batAcceleration, data);
 });
 
@@ -121,6 +104,7 @@ function resetGame() {
   Ball.instance.reset();
   Bat.instance.reset();
   Player.instance.reset();
+  ArcadeFeedback.instance.reset();
 }
 
 let activeClusters = null;

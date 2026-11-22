@@ -4,6 +4,8 @@ import { Bat } from "./Bat.js";
 import { phoneRotationData } from "./main.js";
 import { game_state, getCurrentGameState, setGameState } from "./appState.js";
 
+import { ArcadeFeedback } from "./ArcadeFeedback.js";
+
 export const scene = new THREE.Scene();
 const renderer = new THREE.WebGLRenderer();
 renderer.setSize(window.innerWidth, window.innerHeight);
@@ -20,6 +22,8 @@ const camera = new THREE.PerspectiveCamera(
 //was 0, 2, 16
 camera.position.set(0, 2, battingPopping + 2);
 camera.lookAt(0, 0, 0);
+
+ArcadeFeedback.instance.init(scene, camera);
 
 initPitch();
 createSky(scene);
@@ -48,6 +52,8 @@ export function animate() {
   }
 
   Ball.instance.update(deltaTime); // update ball positon
+
+  ArcadeFeedback.instance.update(0.016, Ball.instance.mesh, Ball.instance.hit);
 
   //render ground
   renderer.render(scene, camera);
