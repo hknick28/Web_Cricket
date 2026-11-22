@@ -1,156 +1,618 @@
 <!doctype html>
 <html>
   <head>
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, user-scalable=no"
+    />
+    <title>WebCricket Vision Controller</title>
     <script src="/socket.io/socket.io.js"></script>
-    <script>
+    <style>
+      * {
+        box-sizing: border-box;
+        user-select: none;
+      }
+      body {
+        margin: 0;
+        padding: 12px;
+        font-family:
+          -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #0b0e14;
+        color: #f0f4f8;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        min-height: 100vh;
+      }
+      header {
+        width: 100%;
+        max-width: 420px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 10px;
+      }
+      h1 {
+        font-size: 18px;
+        margin: 0;
+        letter-spacing: 0.5px;
+        color: #38bdf8;
+      }
+      .controls {
+        display: flex;
+        gap: 8px;
+        width: 100%;
+        max-width: 420px;
+        margin-bottom: 10px;
+      }
+      button {
+        flex: 1;
+        padding: 10px 12px;
+        font-size: 14px;
+        font-weight: 600;
+        border: none;
+        border-radius: 8px;
+        background: #1e293b;
+        color: #f8fafc;
+        cursor: pointer;
+        transition:
+          background 0.15s,
+          transform 0.1s;
+      }
+      button:active {
+        transform: scale(0.97);
+      }
+      #start-btn {
+        background: #0284c7;
+      }
+      #hand-btn.left-handed {
+        background: #7c3aed;
+      }
+      #hud-stage {
+        position: relative;
+        width: 100%;
+        max-width: 420px;
+        aspect-ratio: 4 / 3;
+        background: #000;
+        border-radius: 12px;
+        overflow: hidden;
+        border: 2px solid #334155;
+        transition:
+          border-color 0.15s,
+          box-shadow 0.15s;
+      }
+      #hud-stage.shot-flash {
+        border-color: #22d3ee;
+        box-shadow: 0 0 24px rgba(34, 211, 238, 0.7);
+      }
+      #camera,
+      #overlay {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        transform: scaleX(-1); /* Mirror mode */
+      }
+      #camera {
+        transition: opacity 0.4s ease;
+      }
+      #camera.dimmed {
+        opacity: 0.25;
+      }
+      #banner-overlay {
+        position: absolute;
+        bottom: 10px;
+        left: 10px;
+        right: 10px;
+        padding: 8px 12px;
+        border-radius: 8px;
+        background: rgba(15, 23, 42, 0.85);
+        backdrop-filter: blur(4px);
+        text-align: center;
+        font-size: 14px;
+        font-weight: 600;
+        color: #fbbf24;
+        pointer-events: none;
+      }
+      #shot-callout {
+        position: absolute;
+        top: 14px;
+        left: 50%;
+        transform: translateX(-50%);
+        padding: 6px 14px;
+        border-radius: 20px;
+        background: rgba(6, 182, 212, 0.9);
+        color: #082f49;
+        font-weight: 800;
+        font-size: 15px;
+        letter-spacing: 0.5px;
+        opacity: 0;
+        transition: opacity 0.2s;
+        pointer-events: none;
+        white-space: nowrap;
+      }
+      #shot-callout.visible {
+        opacity: 1;
+      }
+      .telemetry {
+        width: 100%;
+        max-width: 420px;
+        margin-top: 10px;
+        padding: 10px;
+        border-radius: 8px;
+        background: #111827;
+        font-family: monospace;
+        font-size: 12px;
+        color: #94a3b8;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+    </style>
+  </head>
+
+  <body>
+    <header>
+      <h1>WEBCRICKET // VISION HUD</h1>
+      <span
+        id="fps-badge"
+        style="font-family: monospace; font-size: 12px; color: #64748b"
+        >0 FPS</span
+      >
+    </header>
+
+    <div class="controls">
+      <button id="start-btn">Start Camera</button>
+      <button id="calibrate-btn">Recalibrate</button>
+      <button id="hand-btn">Right-Handed</button>
+    </div>
+
+    <div id="hud-stage">
+      <video id="camera" autoplay playsinline muted></video>
+      <canvas id="overlay" width="320" height="240"></canvas>
+      <div id="shot-callout">COVER DRIVE // 88%</div>
+      <div id="banner-overlay">Tap "Start Camera" and prop your phone up</div>
+    </div>
+
+    <div class="telemetry">
+      <div id="output">Orientation: Waiting for camera...</div>
+      <div id="acceleration">Swing Speed: 0.00 | Phase: IDLE</div>
+      <div id="calibration-status">Stance: Uncalibrated</div>
+    </div>
+
+    <script type="module">
+      import {
+        PoseLandmarker,
+        FilesetResolver,
+      } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.mjs";
+
       const socket = io();
 
+      // --- Core Game & Socket State ---
       let latestOrientation = { alpha: 0, beta: 0, gamma: 0 };
       let idleOrientationBuffer = [];
-
       let isSwinging = false;
       let swingSamples = [];
-      let sensorsStarted = false;
-
-      const SWING_COLLECTION_MS = 100;
-      const SWING_COOLDOWN_MS = 400;
+      let cameraStarted = false;
       let inCoolDown = false;
 
-      // ADDED: calibration state. This is the reference pose ("neutral stance")
-      // that everything else gets measured relative to, instead of an
-      // arbitrary game-assumed zero.
-      let calibratedNeutral = null; // { alpha, beta, gamma } once calibrated
+      // Calibration State
+      let calibratedNeutral = null;
       let isCalibrated = false;
-      let calibrationSamples = []; // used to average a short window at calibration time
-      const CALIBRATION_COLLECTION_MS = 500; // how long to sample while calibrating
+      let calibrationSamples = [];
       let isCalibrating = false;
+      let autoCalibrateTimerMs = 0;
 
-      function startSensors() {
-        if (sensorsStarted) return;
-        sensorsStarted = true;
+      // Batting Stance & Swing Phase State
+      let isLeftHanded = false;
+      let swingPhase = "IDLE"; // "IDLE" | "BACKLIFT" | "SWINGING" | "COOLDOWN"
 
-        window.addEventListener("deviceorientation", (event) => {
-          latestOrientation = {
-            alpha: event.alpha || 0,
-            beta: event.beta || 0,
-            gamma: event.gamma || 0,
-          };
+      // Vision & Smoothing State
+      let poseLandmarker = null;
+      let lastVideoTime = -1;
+      let lastFrameTimestamp = 0;
+      let frameCounter = 0;
+      let lastFpsTimestamp = 0;
 
-          // ADDED: while calibrating, collect samples to average instead of
-          // doing anything else with this tick.
-          if (isCalibrating) {
-            calibrationSamples.push({ ...latestOrientation });
-          }
+      let smoothAlpha = 0;
+      let smoothBeta = 0;
+      let smoothGamma = 0;
+      let prevHandCenter = null;
+      const handTrail = []; // Stores recent {x, y} points for glowing bat arc
 
-          // Store pre-swing stance orientations in a ring buffer
-          if (!isSwinging) {
-            idleOrientationBuffer.push({ ...latestOrientation });
-            if (idleOrientationBuffer.length > 10) {
-              idleOrientationBuffer.shift();
+      // --- Tuning Constants ---
+      const SWING_COLLECTION_MS = 65; // Snappy impact window
+      const SWING_COOLDOWN_MS = 400;
+      const CALIBRATION_COLLECTION_MS = 500;
+      const AUTO_CALIBRATE_HOLD_MS = 1400; // Hold still for 1.4s in green box to auto-lock
+
+      const SMOOTHING_FACTOR = 0.65;
+      const SWING_SPEED_THRESHOLD = 18; // Attacking shot threshold
+      const BLOCK_SPEED_THRESHOLD = 8; // Soft defensive push threshold
+      const ANGULAR_ACCEL_SCALE = 0.085;
+      const ALPHA_SENSITIVITY = 95;
+      const BETA_SENSITIVITY = 95;
+
+      // --- DOM References ---
+      const video = document.getElementById("camera");
+      const canvas = document.getElementById("overlay");
+      const ctx = canvas.getContext("2d");
+      const hudStage = document.getElementById("hud-stage");
+      const bannerEl = document.getElementById("banner-overlay");
+      const shotCalloutEl = document.getElementById("shot-callout");
+      const handBtn = document.getElementById("hand-btn");
+
+      document
+        .getElementById("start-btn")
+        .addEventListener("click", startCameraAndPose);
+      document.getElementById("calibrate-btn").addEventListener("click", () => {
+        isCalibrated = false;
+        video.classList.remove("dimmed");
+        calibrate();
+      });
+      handBtn.addEventListener("click", () => {
+        isLeftHanded = !isLeftHanded;
+        handBtn.innerText = isLeftHanded ? "Left-Handed" : "Right-Handed";
+        handBtn.classList.toggle("left-handed", isLeftHanded);
+        isCalibrated = false;
+        video.classList.remove("dimmed");
+        bannerEl.innerText = "Switched stance — hold still in box to lock in";
+      });
+
+      async function startCameraAndPose() {
+        if (cameraStarted) return;
+        cameraStarted = true;
+        bannerEl.innerText = "Starting camera & loading AI tracker...";
+
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: "user",
+              width: { ideal: 320 },
+              height: { ideal: 240 },
+            },
+            audio: false,
+          });
+          video.srcObject = stream;
+          await new Promise((resolve) => {
+            video.onloadedmetadata = () => {
+              video.play();
+              resolve();
+            };
+          });
+
+          const vision = await FilesetResolver.forVisionTasks(
+            "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm",
+          );
+          poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath:
+                "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+              delegate: "GPU",
+            },
+            runningMode: "VIDEO",
+            numPoses: 1,
+          });
+
+          bannerEl.innerText = "Step back until your torso fits inside the box";
+          lastFrameTimestamp = performance.now();
+          lastFpsTimestamp = lastFrameTimestamp;
+          requestAnimationFrame(trackingLoop);
+        } catch (err) {
+          cameraStarted = false;
+          bannerEl.innerText = "Error: " + err.message;
+          console.error(err);
+        }
+      }
+
+      function trackingLoop() {
+        const now = performance.now();
+
+        // Update FPS badge once per second
+        frameCounter++;
+        if (now - lastFpsTimestamp >= 1000) {
+          document.getElementById("fps-badge").innerText =
+            frameCounter + " FPS";
+          frameCounter = 0;
+          lastFpsTimestamp = now;
+        }
+
+        if (poseLandmarker && video.currentTime !== lastVideoTime) {
+          const dtMs = Math.max(1, now - lastFrameTimestamp);
+          lastFrameTimestamp = now;
+          lastVideoTime = video.currentTime;
+
+          const results = poseLandmarker.detectForVideo(video, now);
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+          if (results.landmarks && results.landmarks.length > 0) {
+            const landmarks = results.landmarks[0];
+            const inBox = evaluateFramingAndAutoCalibrate(landmarks, dtMs);
+            drawArcadeOverlay(landmarks, inBox);
+            processPoseFrame(landmarks, dtMs);
+          } else {
+            autoCalibrateTimerMs = 0;
+            drawStanceBox(false, 0);
+            if (!isCalibrated) {
+              bannerEl.innerText = "No player detected — step into view";
             }
           }
+        }
 
-          document.getElementById("output").innerHTML =
-            "alpha: " +
-            latestOrientation.alpha.toFixed(1) +
-            " beta: " +
-            latestOrientation.beta.toFixed(1) +
-            " gamma: " +
-            latestOrientation.gamma.toFixed(1);
+        requestAnimationFrame(trackingLoop);
+      }
 
-          // CHANGED: previously this always emitted raw absolute orientation.
-          // Now, once calibrated, we emit the orientation relative to the
-          // calibrated neutral pose, so the live bat mirrors your real stance
-          // instead of the game's assumed flat/forward zero.
-          // Before calibration, we fall back to raw values (old behavior)
-          // so nothing breaks if the player hasn't calibrated yet.
-          if (isCalibrated) {
-            const liveDelta = {
-              alpha: normalizeAngle(
-                latestOrientation.alpha - calibratedNeutral.alpha,
-              ),
-              beta: normalizeAngle(
-                latestOrientation.beta - calibratedNeutral.beta,
-              ),
-              gamma: normalizeAngle(
-                latestOrientation.gamma - calibratedNeutral.gamma,
-              ),
-            };
-            socket.emit("orientation", liveDelta);
+      // --- Layer 1: Smart Framing & Auto-Calibration ---
+      function evaluateFramingAndAutoCalibrate(landmarks, dtMs) {
+        const ls = landmarks[11];
+        const rs = landmarks[12];
+        const lh = landmarks[23];
+        const rh = landmarks[24];
+        const lw = landmarks[15];
+        const rw = landmarks[16];
+
+        const visible =
+          (ls.visibility ?? 1) > 0.55 &&
+          (rs.visibility ?? 1) > 0.55 &&
+          (lh.visibility ?? 1) > 0.55 &&
+          (rh.visibility ?? 1) > 0.55;
+
+        const hipCenterX = (lh.x + rh.x) / 2;
+        const shoulderWidth = Math.hypot(ls.x - rs.x, ls.y - rs.y);
+
+        const centered = hipCenterX > 0.28 && hipCenterX < 0.72;
+        const goodDistance = shoulderWidth > 0.14 && shoulderWidth < 0.48;
+        const inBox = visible && centered && goodDistance;
+
+        const handCenter = { x: (lw.x + rw.x) / 2, y: (lw.y + rw.y) / 2 };
+
+        if (!isCalibrated && !isCalibrating) {
+          if (!visible) {
+            autoCalibrateTimerMs = 0;
+            bannerEl.innerText = "Step back so shoulders & hips are visible";
+          } else if (!goodDistance) {
+            autoCalibrateTimerMs = 0;
+            bannerEl.innerText =
+              shoulderWidth >= 0.48
+                ? "Too close — take a step back"
+                : "Too far — step slightly closer";
+          } else if (!centered) {
+            autoCalibrateTimerMs = 0;
+            bannerEl.innerText = "Center yourself inside the stance box";
           } else {
-            socket.emit("orientation", latestOrientation);
+            // Check if hands are held relatively still for auto-calibration
+            const handMove = prevHandCenter
+              ? Math.hypot(
+                  handCenter.x - prevHandCenter.x,
+                  handCenter.y - prevHandCenter.y,
+                )
+              : 0;
+
+            if (handMove < 0.015) {
+              autoCalibrateTimerMs += dtMs;
+              const pct = Math.min(
+                100,
+                Math.round(
+                  (autoCalibrateTimerMs / AUTO_CALIBRATE_HOLD_MS) * 100,
+                ),
+              );
+              bannerEl.innerText = `Hold batting stance still... ${pct}%`;
+              if (autoCalibrateTimerMs >= AUTO_CALIBRATE_HOLD_MS) {
+                autoCalibrateTimerMs = 0;
+                calibrate();
+              }
+            } else {
+              autoCalibrateTimerMs = 0;
+              bannerEl.innerText = "In position — hold hands still to lock in";
+            }
           }
+        }
+
+        prevHandCenter = handCenter;
+        return inBox;
+      }
+
+      // --- Layer 2 & 3: Pose Math, Backlift Guard & Swing Detection ---
+      function processPoseFrame(landmarks, dtMs) {
+        const leftShoulder = landmarks[11];
+        const rightShoulder = landmarks[12];
+        const leftWrist = landmarks[15];
+        const rightWrist = landmarks[16];
+        const leftHip = landmarks[23];
+        const rightHip = landmarks[24];
+
+        const shoulderCenter = {
+          x: (leftShoulder.x + rightShoulder.x) / 2,
+          y: (leftShoulder.y + rightShoulder.y) / 2,
+        };
+        const hipCenter = {
+          x: (leftHip.x + rightHip.x) / 2,
+          y: (leftHip.y + rightHip.y) / 2,
+        };
+        const handCenter = {
+          x: (leftWrist.x + rightWrist.x) / 2,
+          y: (leftWrist.y + rightWrist.y) / 2,
+        };
+
+        // Record trail points for HUD
+        handTrail.push({
+          x: handCenter.x * canvas.width,
+          y: handCenter.y * canvas.height,
         });
+        if (handTrail.length > 10) handTrail.shift();
+
+        const torsoHeight = Math.max(
+          0.05,
+          Math.hypot(
+            shoulderCenter.x - hipCenter.x,
+            shoulderCenter.y - hipCenter.y,
+          ),
+        );
+        const shoulderWidth = Math.max(
+          0.05,
+          Math.hypot(
+            leftShoulder.x - rightShoulder.x,
+            leftShoulder.y - rightShoulder.y,
+          ),
+        );
+
+        // Virtual Beta (Vertical Pitch: positive = high backlift, negative = low drive)
+        const verticalNorm = (shoulderCenter.y - handCenter.y) / torsoHeight;
+        const rawBeta = verticalNorm * BETA_SENSITIVITY;
+
+        // Virtual Alpha (Horizontal Sweep: flipped automatically for left-handed batters)
+        const handednessSign = isLeftHanded ? -1 : 1;
+        const horizontalNorm =
+          ((hipCenter.x - handCenter.x) / shoulderWidth) * handednessSign;
+        const rawAlpha = horizontalNorm * ALPHA_SENSITIVITY;
+
+        // Virtual Gamma (Bat face roll / wrist angle)
+        const wristDx = (rightWrist.x - leftWrist.x) * handednessSign;
+        const wristDy = rightWrist.y - leftWrist.y;
+        const rawGamma = (Math.atan2(wristDy, wristDx) * 180) / Math.PI;
+
+        const prevAlpha = smoothAlpha;
+        const prevBeta = smoothBeta;
+
+        smoothAlpha =
+          SMOOTHING_FACTOR * rawAlpha + (1 - SMOOTHING_FACTOR) * smoothAlpha;
+        smoothBeta =
+          SMOOTHING_FACTOR * rawBeta + (1 - SMOOTHING_FACTOR) * smoothBeta;
+        smoothGamma =
+          SMOOTHING_FACTOR * rawGamma + (1 - SMOOTHING_FACTOR) * smoothGamma;
+
+        const dtSeconds = Math.max(0.001, dtMs / 1000);
+        const dAlpha = smoothAlpha - prevAlpha;
+        const dBeta = smoothBeta - prevBeta;
+        const angularSpeed = Math.hypot(dAlpha, dBeta) / dtSeconds;
+        const virtualAcc = angularSpeed * ANGULAR_ACCEL_SCALE;
+
+        const currentOrientation = {
+          alpha: smoothAlpha,
+          beta: smoothBeta,
+          gamma: smoothGamma,
+        };
+
+        handleOrientationUpdate(currentOrientation);
+        handleMotionUpdate(virtualAcc, dBeta, dAlpha, currentOrientation);
       }
 
-      // ADDED: keeps angle differences in the -180..180 range, same logic
-      // you already use inline for deltaAlpha/deltaBeta below, pulled out
-      // so calibration and swing code can both use it.
-      function normalizeAngle(angle) {
-        return ((angle + 180) % 360) - 180;
+      function handleOrientationUpdate(newOrientation) {
+        latestOrientation = newOrientation;
+
+        if (isCalibrating) {
+          calibrationSamples.push({ ...latestOrientation });
+        }
+
+        if (!isSwinging) {
+          idleOrientationBuffer.push({ ...latestOrientation });
+          if (idleOrientationBuffer.length > 10) {
+            idleOrientationBuffer.shift();
+          }
+        }
+
+        document.getElementById("output").innerText =
+          `α: ${latestOrientation.alpha.toFixed(1)}°  β: ${latestOrientation.beta.toFixed(1)}°  γ: ${latestOrientation.gamma.toFixed(1)}°`;
+
+        if (isCalibrated) {
+          const liveDelta = {
+            alpha: normalizeAngle(
+              latestOrientation.alpha - calibratedNeutral.alpha,
+            ),
+            beta: normalizeAngle(
+              latestOrientation.beta - calibratedNeutral.beta,
+            ),
+            gamma: normalizeAngle(
+              latestOrientation.gamma - calibratedNeutral.gamma,
+            ),
+          };
+          socket.emit("orientation", liveDelta);
+        } else {
+          socket.emit("orientation", latestOrientation);
+        }
       }
 
-      window.addEventListener("devicemotion", (event) => {
-        let x = event.acceleration.x || 0;
-        let y = event.acceleration.y || 0;
-        let z = event.acceleration.z || 0;
-        let acc = Math.sqrt(x ** 2 + y ** 2 + z ** 2);
-
-        document.getElementById("acceleration").innerHTML =
-          "Total Acceleration: " + acc.toFixed(2);
+      function handleMotionUpdate(acc, dBeta, dAlpha, currentOrientation) {
+        document.getElementById("acceleration").innerText =
+          `Swing Speed: ${acc.toFixed(2)} | Phase: ${swingPhase}`;
 
         if (isSwinging) {
-          swingSamples.push({ acc, orientation: { ...latestOrientation } });
+          swingSamples.push({
+            acc,
+            dBeta,
+            orientation: { ...currentOrientation },
+          });
           return;
         }
 
-        if (inCoolDown || acc < 20) return;
+        if (inCoolDown) {
+          swingPhase = "COOLDOWN";
+          return;
+        }
 
+        // Backlift Detection: hands rising high without triggering a false swing
+        const relativeBeta = isCalibrated
+          ? currentOrientation.beta - calibratedNeutral.beta
+          : currentOrientation.beta;
+
+        if (
+          relativeBeta > 25 &&
+          dBeta > 0.5 &&
+          acc < SWING_SPEED_THRESHOLD * 1.4
+        ) {
+          swingPhase = "BACKLIFT";
+          return;
+        }
+
+        // Backlift Guard: only trigger swing if hands are moving downward into ball (dBeta < 0)
+        // OR sweeping fast horizontally across the body (cross-bat pull/cut)
+        const isForwardOrHorizontalSwing =
+          dBeta < -0.5 || Math.abs(dAlpha) > 2.5;
+
+        if (acc < BLOCK_SPEED_THRESHOLD || !isForwardOrHorizontalSwing) {
+          if (swingPhase !== "BACKLIFT") swingPhase = "IDLE";
+          return;
+        }
+
+        // Trigger active swing collection window
         isSwinging = true;
+        swingPhase = "SWINGING";
 
-        // CHANGED: reference point for swing deltas is now the live-calibrated
-        // neutral pose when available, instead of just the pre-swing idle
-        // buffer. Falls back to the old idle-buffer behavior if the player
-        // hasn't calibrated yet, so nothing breaks.
         const preSwingBaseline = isCalibrated
           ? calibratedNeutral
           : idleOrientationBuffer.length > 0
             ? idleOrientationBuffer[0]
-            : { ...latestOrientation };
+            : { ...currentOrientation };
 
-        swingSamples = [{ acc, orientation: { ...latestOrientation } }];
+        swingSamples = [{ acc, dBeta, orientation: { ...currentOrientation } }];
 
         setTimeout(() => {
-          // Find sample when acceleration is at its peak
           const peakSample = swingSamples.reduce((max, s) =>
             s.acc > max.acc ? s : max,
           );
 
-          // Calculate relative yaw (alpha) deviation from pre-swing stance
-          let rawDeltaAlpha =
-            peakSample.orientation.alpha - preSwingBaseline.alpha;
+          const deltaAlpha = normalizeAngle(
+            peakSample.orientation.alpha - preSwingBaseline.alpha,
+          );
+          const deltaBeta = normalizeAngle(
+            peakSample.orientation.beta - preSwingBaseline.beta,
+          );
+          const deltaGamma = normalizeAngle(
+            peakSample.orientation.gamma - preSwingBaseline.gamma,
+          );
 
-          rawDeltaAlpha += 36; //neutralie wrist lokcing at impact
-          let deltaAlpha = ((rawDeltaAlpha + 180) % 360) - 180;
+          const isCrossBat = Math.abs(deltaAlpha) > 85;
+          const isDefensiveBlock = peakSample.acc < SWING_SPEED_THRESHOLD;
+          const isLofted = !isDefensiveBlock && peakSample.dBeta > 1.5;
 
-          // Calculate relative pitch (beta) deviation from pre-swing stance
-          let rawDeltaBeta =
-            peakSample.orientation.beta - preSwingBaseline.beta;
-          let deltaBeta = ((rawDeltaBeta + 180) % 360) - 180;
-
-          // Calculate relative roll (gamma) deviation
-          let deltaGamma =
-            peakSample.orientation.gamma - preSwingBaseline.gamma;
-
-          //figure out if shot is crossbat or straight bat
-          // Determine cross-bat using relative deviations
-          let isCrossBat = Math.abs(deltaAlpha) > 100;
-          //Math.abs(deltaGamma) > 100 || Math.abs(deltaBeta) > 100
-
-          // Send impulse trigger along with relative orientation snapshot at impact
+          // Emit existing Socket.IO contract + enriched shot metadata
           socket.emit("swing", {
             batAcceleration: peakSample.acc,
             shotType: isCrossBat,
+            isLofted: isLofted,
+            isDefensiveBlock: isDefensiveBlock,
             impactOrientation: {
               alpha: deltaAlpha,
               beta: deltaBeta,
@@ -158,40 +620,44 @@
             },
           });
 
+          triggerShotHudFeedback(
+            peakSample.acc,
+            isCrossBat,
+            isLofted,
+            isDefensiveBlock,
+          );
+
           swingSamples = [];
           isSwinging = false;
-
           inCoolDown = true;
+          swingPhase = "COOLDOWN";
+
           setTimeout(() => {
             inCoolDown = false;
+            swingPhase = "IDLE";
           }, SWING_COOLDOWN_MS);
         }, SWING_COLLECTION_MS);
-      });
+      }
 
-      // CHANGED: calibrate() now actually captures a neutral pose locally,
-      // in addition to whatever the "calibrate" socket event was already
-      // doing server-side. Hold your real batting stance still, then press
-      // the button — it samples for CALIBRATION_COLLECTION_MS and averages.
+      function normalizeAngle(angle) {
+        let wrapped = ((angle + 180) % 360) - 180;
+        return wrapped < -180 ? wrapped + 360 : wrapped;
+      }
+
       function calibrate() {
-        if (isCalibrating) return; // ADDED: guard against double-triggering
-
+        if (isCalibrating) return;
         isCalibrating = true;
         calibrationSamples = [];
-
-        document.getElementById("calibration-status").innerHTML =
-          "Calibrating... hold your stance still";
+        bannerEl.innerText = "Locking stance...";
 
         setTimeout(() => {
           isCalibrating = false;
 
           if (calibrationSamples.length === 0) {
-            document.getElementById("calibration-status").innerHTML =
-              "Calibration failed — no sensor data. Try again.";
+            bannerEl.innerText = "Calibration failed — step into camera view";
             return;
           }
 
-          // Average the collected samples for a stable reference point,
-          // rather than trusting a single noisy instantaneous reading.
           const sum = calibrationSamples.reduce(
             (acc, s) => ({
               alpha: acc.alpha + s.alpha,
@@ -208,29 +674,111 @@
           };
           isCalibrated = true;
 
-          document.getElementById("calibration-status").innerHTML =
-            "Calibrated — neutral alpha: " +
-            calibratedNeutral.alpha.toFixed(1) +
-            " beta: " +
-            calibratedNeutral.beta.toFixed(1) +
-            " gamma: " +
-            calibratedNeutral.gamma.toFixed(1);
+          // Dim camera video so the arcade HUD graphics pop
+          video.classList.add("dimmed");
+          bannerEl.innerText = "LOCKED IN — Ready for delivery!";
+          bannerEl.style.color = "#4ade80";
 
-          socket.emit("calibrate"); // unchanged: original server-side signal kept
+          document.getElementById("calibration-status").innerText =
+            `Stance Locked (α:${calibratedNeutral.alpha.toFixed(0)}° β:${calibratedNeutral.beta.toFixed(0)}°)`;
+
+          socket.emit("calibrate");
         }, CALIBRATION_COLLECTION_MS);
       }
-    </script>
-  </head>
 
-  <body>
-    <h1>Controller</h1>
-    <button onclick="startSensors()">Start</button>
-    <button onclick="calibrate()">Calibrate Offsets</button>
-    <div id="output">Waiting for sensor...</div>
-    <div id="acceleration">Acceleration: Waiting...</div>
-    <!-- ADDED: shows calibration status/result on-screen, since you can't see console logs on mobile -->
-    <div id="calibration-status">
-      Not calibrated yet — hold your stance and press Calibrate
-    </div>
+      // --- Layer 4: Arcade HUD Drawing & Shot Callouts ---
+      function drawStanceBox(inBox, progressRatio) {
+        const boxW = canvas.width * 0.48;
+        const boxH = canvas.height * 0.78;
+        const boxX = (canvas.width - boxW) / 2;
+        const boxY = (canvas.height - boxH) / 2;
+
+        ctx.strokeStyle = isCalibrated
+          ? "rgba(56, 189, 248, 0.35)"
+          : inBox
+            ? "#4ade80"
+            : "#fbbf24";
+        ctx.lineWidth = isCalibrated ? 2 : 3;
+        ctx.setLineDash([8, 6]);
+        ctx.strokeRect(boxX, boxY, boxW, boxH);
+        ctx.setLineDash([]);
+
+        // Progress bar along top of stance box during auto-calibration
+        if (!isCalibrated && progressRatio > 0) {
+          ctx.fillStyle = "#4ade80";
+          ctx.fillRect(boxX, boxY - 6, boxW * progressRatio, 4);
+        }
+      }
+
+      function drawArcadeOverlay(landmarks, inBox) {
+        const progress = Math.min(
+          1,
+          autoCalibrateTimerMs / AUTO_CALIBRATE_HOLD_MS,
+        );
+        drawStanceBox(inBox, progress);
+
+        // Draw glowing bat swing trail
+        if (handTrail.length > 1) {
+          for (let i = 1; i < handTrail.length; i++) {
+            const alpha = i / handTrail.length;
+            ctx.strokeStyle = `rgba(34, 211, 238, ${alpha * 0.9})`;
+            ctx.lineWidth = alpha * 8;
+            ctx.lineCap = "round";
+            ctx.beginPath();
+            ctx.moveTo(handTrail[i - 1].x, handTrail[i - 1].y);
+            ctx.lineTo(handTrail[i].x, handTrail[i].y);
+            ctx.stroke();
+          }
+        }
+
+        // Draw subtle joint markers & virtual bat handle bar
+        const keyIndices = [11, 12, 13, 14, 15, 16, 23, 24];
+        ctx.fillStyle = isCalibrated ? "rgba(74, 222, 128, 0.65)" : "#4ade80";
+        for (const idx of keyIndices) {
+          const lm = landmarks[idx];
+          ctx.beginPath();
+          ctx.arc(
+            lm.x * canvas.width,
+            lm.y * canvas.height,
+            3.5,
+            0,
+            2 * Math.PI,
+          );
+          ctx.fill();
+        }
+
+        // Highlight hands/bat grip
+        ctx.strokeStyle = "#facc15";
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(
+          landmarks[15].x * canvas.width,
+          landmarks[15].y * canvas.height,
+        );
+        ctx.lineTo(
+          landmarks[16].x * canvas.width,
+          landmarks[16].y * canvas.height,
+        );
+        ctx.stroke();
+      }
+
+      function triggerShotHudFeedback(acc, isCrossBat, isLofted, isBlock) {
+        const powerPct = Math.min(100, Math.round((acc / 35) * 100));
+        let label = "DRIVE";
+        if (isBlock) label = "DEFENSIVE BLOCK";
+        else if (isCrossBat)
+          label = isLofted ? "LOFTED PULL / CUT" : "PULL / CUT";
+        else if (isLofted) label = "LOFTED DRIVE";
+
+        shotCalloutEl.innerText = `${label} // ${powerPct}%`;
+        shotCalloutEl.classList.add("visible");
+        hudStage.classList.add("shot-flash");
+
+        setTimeout(() => {
+          shotCalloutEl.classList.remove("visible");
+          hudStage.classList.remove("shot-flash");
+        }, 900);
+      }
+    </script>
   </body>
 </html>
