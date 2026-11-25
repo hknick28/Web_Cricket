@@ -4,9 +4,7 @@ import "./stump.js";
 import { Ball } from "./Ball.js";
 import { Bat } from "./Bat.js";
 import { currentGameState, game_state, setGameState } from "./appState.js";
-import "./scene.js";
 import { Player } from "./Player.js";
-import { ArcadeFeedback } from "./ArcadeFeedback.js";
 import {
   proccessDataSample,
   buildShotClusters,
@@ -15,32 +13,78 @@ import {
 
 export const socket = io();
 
-// Handle menu buttons
-document.getElementById("startBtn")?.addEventListener("click", () => {
+let waitingForPreGameCalibration = false;
+let matchStarted = false;
+
+function beginMatchPlay() {
+  if (matchStarted) return;
+  matchStarted = true;
+  waitingForPreGameCalibration = false;
+
   setGameState(game_state.PLAYING);
-  console.log("Game state set to PLAYING");
-  document.getElementById("menuContainer").style.display = "none";
-  document.getElementById("hudStatus").style.display = "none";
-  document.getElementById("hudContainer").style.display = "flex";
+  console.log("🏏 Game state set to PLAYING");
+  const menu = document.getElementById("menuContainer");
+  const status = document.getElementById("hudStatus");
+  const hud = document.getElementById("hudContainer");
+
+  if (menu) menu.style.display = "none";
+  if (status) status.style.display = "none";
+  if (hud) hud.style.display = "flex";
+
   Ball.instance.draw();
   animate();
+}
+
+// 2-Device Mode Start
+document.getElementById("startBtn")?.addEventListener("click", () => {
+  const menu = document.getElementById("menuContainer");
+  const status = document.getElementById("hudStatus");
+  if (menu) menu.style.display = "none";
+  if (status) {
+    status.style.display = "block";
+    status.innerText =
+      "Step into camera view on your phone & hold stance to calibrate...";
+  }
+  waitingForPreGameCalibration = true;
+});
+
+// Single-Device Cast Mode Start (exact capital P matching PhoneVisionController.js)
+document.getElementById("castModeBtn")?.addEventListener("click", async () => {
+  try {
+    const { PhoneVisionController } =
+      await import("./PhoneVisionController.js");
+    const menu = document.getElementById("menuContainer");
+    const status = document.getElementById("hudStatus");
+    if (menu) menu.style.display = "none";
+    if (status) status.style.display = "none";
+
+    PhoneVisionController.instance.startWithPreGameCalibration(() => {
+      beginMatchPlay();
+    });
+  } catch (err) {
+    console.error("❌ Could not load PhoneVisionController.js:", err);
+    alert("Error loading PhoneVisionController.js: " + err.message);
+  }
 });
 
 document.getElementById("calibrateBtn")?.addEventListener("click", () => {});
 
 document.getElementById("restartBtn")?.addEventListener("click", () => {
-  console.log("Game restarted");
   resetGame();
   setGameState(game_state.PLAYING);
-  document.getElementById("gameOverModal").style.display = "none";
+  const modal = document.getElementById("gameOverModal");
+  if (modal) modal.style.display = "none";
 });
 
 document.getElementById("exitBtn")?.addEventListener("click", () => {
-  console.log("Game exited");
   resetGame();
+  matchStarted = false;
+  waitingForPreGameCalibration = false;
   setGameState(game_state.MENU);
-  document.getElementById("gameOverModal").style.display = "none";
-  document.getElementById("menuContainer").style.display = "flex";
+  const modal = document.getElementById("gameOverModal");
+  const menu = document.getElementById("menuContainer");
+  if (modal) modal.style.display = "none";
+  if (menu) menu.style.display = "flex";
 });
 
 export const phoneRotationData = {
@@ -67,11 +111,13 @@ function calibrate() {
 
 socket.on("calibrate", () => {
   calibrate();
+  if (waitingForPreGameCalibration) {
+    beginMatchPlay();
+  }
 });
 
 socket.on("orientation", (data) => {
   const { alpha, beta, gamma } = data;
-
   latestAlpha = alpha;
   latestGamma = gamma;
   latestBeta = beta;
@@ -91,7 +137,7 @@ socket.on("swing", (data) => {
     return;
   }
 
-  const { batAcceleration, shotType, impactOrientation } = data;
+  const { batAcceleration, impactOrientation } = data;
 
   if (impactOrientation) {
     Bat.instance.updateRotationData(impactOrientation);
@@ -104,7 +150,6 @@ function resetGame() {
   Ball.instance.reset();
   Bat.instance.reset();
   Player.instance.reset();
-  ArcadeFeedback.instance.reset();
 }
 
 let activeClusters = null;

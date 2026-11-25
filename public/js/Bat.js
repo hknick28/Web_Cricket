@@ -13,9 +13,7 @@ export class Bat {
   #MAX_SPEED = 100;
   #MIN_SPEED = 15;
 
-  #REACH_RADIUS = Math.max(2.6, windowLength * 0.85);
-  #reachOrigin;
-
+  #hitOrigin;
   #lastContactOffset;
   #batMesh;
   #activeSwingTimer = null;
@@ -25,19 +23,20 @@ export class Bat {
       throw new Error("Use Bat.getInstance()!");
     }
 
-    this.#reachOrigin = new THREE.Vector3(0, 0.9, battingPopping - 1.1);
+    this.#hitOrigin = new THREE.Vector3(0, 1.0, battingPopping - 1.1);
 
-    const geometry = new THREE.SphereGeometry(this.#REACH_RADIUS, 16, 12);
+    // Wide crease hitting box (generous X, Y, Z coverage so low/wide balls never slip under a sphere)
+    const geometry = new THREE.BoxGeometry(5.5, 2.6, windowLength + 2.6);
     const material = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
-      visible: true,
+      visible: true, // Set to false once you are happy with hit detection
       wireframe: true,
       transparent: true,
       opacity: 0.25,
     });
 
     this.#batMesh = new THREE.Mesh(geometry, material);
-    this.#batMesh.position.copy(this.#reachOrigin);
+    this.#batMesh.position.copy(this.#hitOrigin);
 
     const dir = new THREE.Vector3(0, 0, -1);
     const origin = new THREE.Vector3(0, 0, 0);
@@ -51,6 +50,7 @@ export class Bat {
     return this.#batMesh;
   }
 
+  // Updates visual direction arrow without skewing hit-box bounds
   updateRotationData(phoneData) {
     const yawDeg = THREE.MathUtils.clamp((phoneData.alpha || 0) * 0.8, -85, 85);
     this.#batMesh.rotation.set(0, THREE.MathUtils.degToRad(yawDeg), 0);
@@ -61,6 +61,15 @@ export class Bat {
   }
 
   checkSwing(ball, speed, swingData) {
+    console.log(
+      "🏏 checkSwing called | speed:",
+      speed.toFixed(1),
+      "canSwing:",
+      this.#canSwing,
+      "ball.hit:",
+      ball.hit,
+    );
+
     if (!this.#canSwing || ball.hit) {
       return;
     }
@@ -72,7 +81,7 @@ export class Bat {
     if (this.#activeSwingTimer) clearInterval(this.#activeSwingTimer);
 
     const swingStartTime = performance.now();
-    const ACTIVE_SWING_WINDOW_MS = 180;
+    const ACTIVE_SWING_WINDOW_MS = 220; // Generous 220ms window to absorb camera latency
 
     this.#activeSwingTimer = setInterval(() => {
       const elapsed = performance.now() - swingStartTime;
@@ -80,6 +89,9 @@ export class Bat {
       if (!this.#canSwing || ball.hit || elapsed > ACTIVE_SWING_WINDOW_MS) {
         clearInterval(this.#activeSwingTimer);
         this.#activeSwingTimer = null;
+        if (!ball.hit && elapsed > ACTIVE_SWING_WINDOW_MS) {
+          console.log("❌ MISSED — ball z:", ball.mesh?.position?.z ?? ball.z);
+        }
         return;
       }
 
@@ -88,10 +100,12 @@ export class Bat {
   }
 
   #tryConnect(ball, speed, swingData) {
-    const contact = this.#checkReach(ball);
-    if (!contact.inReach) {
+    const contact = this.#checkBoxHit(ball);
+    if (!contact.isHit) {
       return false;
     }
+
+    console.log("✅ HIT! Timing quality:", contact.timingQuality.toFixed(2));
 
     this.#canSwing = false;
     if (this.#activeSwingTimer) {
@@ -99,14 +113,12 @@ export class Bat {
       this.#activeSwingTimer = null;
     }
 
+    const ballZ = ball.mesh ? ball.mesh.position.z : ball.z;
     let timingLabel = "GOOD TIMING";
-    if (contact.timingQuality >= 0.85 || Timing.PERFECT.checkBounds(ball.z)) {
+    if (contact.timingQuality >= 0.85 || Timing.PERFECT.checkBounds(ballZ)) {
       this.#hitZone = Timing.PERFECT;
       timingLabel = "PERFECT TIMING";
-    } else if (
-      ball.z < this.#reachOrigin.z ||
-      Timing.EARLY.checkBounds(ball.z)
-    ) {
+    } else if (ballZ < this.#hitOrigin.z || Timing.EARLY.checkBounds(ballZ)) {
       this.#hitZone = Timing.EARLY;
       timingLabel = "EARLY TIMING";
     } else {
@@ -129,19 +141,30 @@ export class Bat {
     return true;
   }
 
-  #checkReach(ball) {
-    const ballPos = ball.mesh.position;
-    const distance = ballPos.distanceTo(this.#reachOrigin);
+  #checkBoxHit(ball) {
+    // Axis-aligned bounds around #hitOrigin so rotating the arrow never shrinks the box
+    const halfW = 2.75;
+    const halfH = 1.3;
+    const halfD = (windowLength + 2.6) / 2;
 
-    if (distance > this.#REACH_RADIUS) {
-      return { inReach: false, distance, timingQuality: 0, offset: null };
+    const bx = ball.mesh ? ball.mesh.position.x : ball.x;
+    const by = ball.mesh ? ball.mesh.position.y : ball.y;
+    const bz = ball.mesh ? ball.mesh.position.z : ball.z;
+
+    const dx = bx - this.#hitOrigin.x;
+    const dy = by - this.#hitOrigin.y;
+    const dz = bz - this.#hitOrigin.z;
+
+    if (Math.abs(dx) > halfW || Math.abs(dy) > halfH || Math.abs(dz) > halfD) {
+      return { isHit: false, timingQuality: 0, offset: null };
     }
 
-    const normalizedDist = distance / this.#REACH_RADIUS;
-    const timingQuality = THREE.MathUtils.lerp(1.0, 0.65, normalizedDist);
-    const offset = ballPos.clone().sub(this.#reachOrigin);
+    // Timing quality based on Z closeness to ideal impact plane
+    const zRatio = Math.min(1, Math.abs(dz) / halfD);
+    const timingQuality = THREE.MathUtils.lerp(1.0, 0.7, zRatio);
+    const offset = new THREE.Vector3(dx, dy, dz);
 
-    return { inReach: true, distance, timingQuality, offset };
+    return { isHit: true, timingQuality, offset };
   }
 
   launchBall(ball, speed, swingData, timingQuality = 1.0) {
@@ -150,7 +173,6 @@ export class Bat {
       this.#MIN_SPEED,
       this.#MAX_SPEED,
     );
-    // Smooth curve: slow hand push (speed 16-28) naturally produces a soft block; fast swing produces power
     const normalizedPower =
       (clampedSpeed - this.#MIN_SPEED) / (this.#MAX_SPEED - this.#MIN_SPEED);
 
@@ -158,7 +180,7 @@ export class Bat {
     const shoulderTilt = swingData.impactOrientation?.gamma || 0;
     const verticalSlope = swingData.verticalSlope || 0;
 
-    // 1. Continuous Horizontal Angle (-95° leg-side to +95° off-side) directly from hand & shoulder vector
+    // 1. Continuous Horizontal Angle (-95° leg-side to +95° off-side)
     const horizontalDeg = THREE.MathUtils.clamp(
       alpha * 0.95 + shoulderTilt * 0.3,
       -95,
@@ -166,8 +188,7 @@ export class Bat {
     );
     const azimuthRad = THREE.MathUtils.degToRad(horizontalDeg);
 
-    // 2. Continuous Elevation Angle:
-    // Low power stays along the ground (5°); high power + upward swing slope lifts smoothly up to 34°
+    // 2. Continuous Elevation Angle (5° grounded push -> up to 28° lofted drive)
     const upwardFactor = THREE.MathUtils.clamp(verticalSlope / 4.0, 0, 1);
     const elevationDeg = THREE.MathUtils.lerp(
       5,
@@ -176,18 +197,15 @@ export class Bat {
     );
     const elevationRad = THREE.MathUtils.degToRad(elevationDeg);
 
-    // 3. Continuous Exit Speed:
-    // Soft push (normalizedPower ~ 0.05) -> ~3.5 m/s (rolls gently like a block)
-    // Hard drive (normalizedPower ~ 0.90) -> ~24 m/s (races to the boundary)
-    const minExitSpeed = 3.2;
+    // 3. Continuous Exit Speed
+    const minExitSpeed = 3.5;
     const maxExitSpeed = Math.abs(ball.speed) * 0.35 + 19 * timingQuality;
     const exitSpeed = THREE.MathUtils.lerp(
       minExitSpeed,
       maxExitSpeed,
-      Math.pow(normalizedPower, 1.15),
+      Math.pow(normalizedPower, 1.1),
     );
 
-    // 4. Convert spherical angles into 3D velocity
     const horizontalSpeed = exitSpeed * Math.cos(elevationRad);
     ball.vx = Math.sin(azimuthRad) * horizontalSpeed;
     ball.vy = Math.sin(elevationRad) * exitSpeed;
