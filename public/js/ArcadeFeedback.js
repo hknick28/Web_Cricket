@@ -7,13 +7,11 @@ export class ArcadeFeedback {
   #baseCameraPos = new THREE.Vector3();
   #shakeIntensity = 0;
 
-  // Ball trail state
   #trailPoints = [];
   #trailMeshes = [];
   #MAX_TRAIL_LENGTH = 22;
   #currentTrailColor = new THREE.Color(0x38bdf8);
 
-  // DOM banner elements
   #bannerEl;
   #titleEl;
   #subEl;
@@ -85,8 +83,8 @@ export class ArcadeFeedback {
     const banner = document.createElement("div");
     banner.id = "wc-arcade-banner";
     banner.innerHTML = `
-      <div id="wc-arcade-title">PERFECT TIMING — COVER DRIVE</div>
-      <div id="wc-arcade-sub">POWER 92% // MIDDLE OF THE BAT</div>
+      <div id="wc-arcade-title">PERFECT TIMING — OFF-SIDE</div>
+      <div id="wc-arcade-sub">POWER 92%</div>
     `;
     document.body.appendChild(banner);
 
@@ -99,42 +97,41 @@ export class ArcadeFeedback {
     const powerPct = Math.min(100, Math.round(speed));
     const alpha = swingData.impactOrientation?.alpha || 0;
 
-    // 1. Classify cricket shot name from swing geometry & direction
-    const shotName = this.#classifyShotName(swingData, alpha);
+    // Pure field direction zone (no rigid shot-name guessing)
+    let directionZone = "DOWN THE GROUND";
+    if (alpha > 55) directionZone = "SQUARE OFF-SIDE";
+    else if (alpha > 16) directionZone = "OFF-SIDE";
+    else if (alpha < -55) directionZone = "SQUARE LEG-SIDE";
+    else if (alpha < -16) directionZone = "LEG-SIDE";
 
-    // 2. Dynamic trail & banner accent color based on batAcceleration
     let accentHex = "#38bdf8";
-    if (swingData.isDefensiveBlock) {
+    if (speed < 30) {
       accentHex = "#94a3b8";
       this.#currentTrailColor.setHex(0x94a3b8);
     } else if (speed >= 75) {
-      accentHex = "#f59e0b"; // Gold (monster hit)
+      accentHex = "#f59e0b";
       this.#currentTrailColor.setHex(0xffaa00);
-    } else if (speed >= 45) {
-      accentHex = "#22d3ee"; // Electric Cyan (boundary pace)
+    } else if (speed >= 48) {
+      accentHex = "#22d3ee";
       this.#currentTrailColor.setHex(0x00ffff);
     } else {
-      accentHex = "#4ade80"; // Emerald Green (soft placement)
+      accentHex = "#4ade80";
       this.#currentTrailColor.setHex(0x4ade80);
     }
 
-    // 3. Detect "Middle of the Bat" sweet-spot contact
     const distFromSweetSpot = Math.hypot(
       contactOffset?.x || 0,
       contactOffset?.y || 0,
     );
-    const isSweetSpot =
-      !swingData.isDefensiveBlock && distFromSweetSpot < 0.65 && speed >= 50;
+    const isSweetSpot = distFromSweetSpot < 0.75 && speed >= 50;
 
-    // 4. Camera shake on middle-of-the-bat / hard contact
-    if (!swingData.isDefensiveBlock) {
+    if (speed >= 30) {
       const normalizedPower = Math.min(1, speed / 100);
       this.#shakeIntensity = normalizedPower * (isSweetSpot ? 0.35 : 0.16);
     }
 
-    // 5. Show Big-Screen Shot Callout Banner
     const prefix = isSweetSpot ? "SWEET SPOT" : timingLabel || "GOOD TIMING";
-    this.#titleEl.innerText = `${prefix} — ${shotName}`;
+    this.#titleEl.innerText = `${prefix} — ${directionZone}`;
     this.#titleEl.style.color = accentHex;
     this.#bannerEl.style.borderColor = accentHex;
     this.#bannerEl.style.boxShadow = `0 12px 32px rgba(0,0,0,0.65), 0 0 28px ${accentHex}66`;
@@ -150,26 +147,9 @@ export class ArcadeFeedback {
     }, 2200);
   }
 
-  #classifyShotName(swingData, alpha) {
-    if (swingData.isDefensiveBlock) return "FORWARD DEFENSIVE BLOCK";
-
-    const loftPrefix = swingData.isLofted ? "LOFTED " : "";
-
-    if (swingData.shotType) {
-      return alpha >= 0 ? `${loftPrefix}SQUARE CUT` : `${loftPrefix}PULL SHOT`;
-    }
-
-    if (alpha > 28) return `${loftPrefix}COVER DRIVE`;
-    if (alpha > 10) return `${loftPrefix}OFF DRIVE`;
-    if (alpha < -28) return `${loftPrefix}FLICK / ON DRIVE`;
-    if (alpha < -10) return `${loftPrefix}ON DRIVE`;
-    return `${loftPrefix}STRAIGHT DRIVE`;
-  }
-
   update(dtSeconds, ballMesh, isBallHit) {
     if (!this.#scene || !this.#camera) return;
 
-    // 1. Decaying camera shake
     if (this.#shakeIntensity > 0.002) {
       const offsetX = (Math.random() - 0.5) * 2 * this.#shakeIntensity;
       const offsetY = (Math.random() - 0.5) * 2 * this.#shakeIntensity;
@@ -184,7 +164,6 @@ export class ArcadeFeedback {
       this.#camera.position.copy(this.#baseCameraPos);
     }
 
-    // 2. Dynamic glowing ball trail
     if (ballMesh && isBallHit) {
       this.#trailPoints.push(ballMesh.position.clone());
       if (this.#trailPoints.length > this.#MAX_TRAIL_LENGTH) {

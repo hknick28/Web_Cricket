@@ -155,7 +155,7 @@
 
   <body>
     <header>
-      <h1>WEBCRICKET // VISION HUD</h1>
+      <h1>WEBCRICKET // VECTOR HUD</h1>
       <span
         id="fps-badge"
         style="font-family: monospace; font-size: 12px; color: #64748b"
@@ -172,13 +172,13 @@
     <div id="hud-stage">
       <video id="camera" autoplay playsinline muted></video>
       <canvas id="overlay" width="320" height="240"></canvas>
-      <div id="shot-callout">COVER DRIVE // 88%</div>
+      <div id="shot-callout">SWING // 78%</div>
       <div id="banner-overlay">Tap "Start Camera" and prop your phone up</div>
     </div>
 
     <div class="telemetry">
-      <div id="output">Orientation: Waiting for camera...</div>
-      <div id="acceleration">Swing Speed: 0.00 | Phase: IDLE</div>
+      <div id="output">Direction: 0° | Lift: 0° | Shoulder Tilt: 0°</div>
+      <div id="acceleration">Swing Speed: 0.0 | State: IDLE</div>
       <div id="calibration-status">Stance: Uncalibrated</div>
     </div>
 
@@ -216,20 +216,23 @@
       let smoothBeta = 0;
       let smoothGamma = 0;
       let prevHandCenter = null;
+      let prevNormHandPos = null;
       const handTrail = [];
 
-      // Tuned to match Bat.js (#MIN_SPEED = 25, #MAX_SPEED = 100)
-      const SWING_COLLECTION_MS = 50;
-      const SWING_COOLDOWN_MS = 350;
+      // --- Pure Vector Tuning Constants ---
+      const SWING_COLLECTION_MS = 60;
+      const SWING_COOLDOWN_MS = 380;
       const CALIBRATION_COLLECTION_MS = 500;
       const AUTO_CALIBRATE_HOLD_MS = 1400;
 
-      const SMOOTHING_FACTOR = 0.7;
-      const SWING_SPEED_THRESHOLD = 32; // Full attacking swing threshold
-      const BLOCK_SPEED_THRESHOLD = 18; // Intentional defensive push threshold (prevents idle misfires)
-      const ANGULAR_ACCEL_SCALE = 0.24; // Maps real swings into 35..100 range for Bat.js
-      const ALPHA_SENSITIVITY = 100;
-      const BETA_SENSITIVITY = 100;
+      const SMOOTHING_FACTOR = 0.6;
+      const FRAME_DEADZONE_NORM = 0.04; // Ignore tiny camera noise when standing still
+      const MIN_NET_SWING_ARC = 0.14; // Minimum hand travel to count as an intentional swing
+      const MIN_SWING_TRIGGER_SPEED = 16; // Triggers for both soft blocks (16-35) and hard hits (35-100)
+
+      const ANGULAR_ACCEL_SCALE = 0.24;
+      const ALPHA_SENSITIVITY = 95;
+      const BETA_SENSITIVITY = 95;
 
       const video = document.getElementById("camera");
       const canvas = document.getElementById("overlay");
@@ -328,6 +331,7 @@
             processPoseFrame(landmarks, dtMs);
           } else {
             autoCalibrateTimerMs = 0;
+            prevNormHandPos = null;
             drawStanceBox(false, 0);
             if (!isCalibrated) {
               bannerEl.innerText = "No player detected — step into view";
@@ -347,10 +351,10 @@
         const rw = landmarks[16];
 
         const visible =
-          (ls.visibility ?? 1) > 0.55 &&
-          (rs.visibility ?? 1) > 0.55 &&
-          (lh.visibility ?? 1) > 0.55 &&
-          (rh.visibility ?? 1) > 0.55;
+          (ls.visibility ?? 1) > 0.6 &&
+          (rs.visibility ?? 1) > 0.6 &&
+          (lh.visibility ?? 1) > 0.6 &&
+          (rh.visibility ?? 1) > 0.6;
 
         const hipCenterX = (lh.x + rh.x) / 2;
         const shoulderWidth = Math.hypot(ls.x - rs.x, ls.y - rs.y);
@@ -414,6 +418,11 @@
         const leftHip = landmarks[23];
         const rightHip = landmarks[24];
 
+        const wristsVisible =
+          (leftWrist.visibility ?? 1) > 0.45 &&
+          (rightWrist.visibility ?? 1) > 0.45;
+        if (!wristsVisible) return;
+
         const shoulderCenter = {
           x: (leftShoulder.x + rightShoulder.x) / 2,
           y: (leftShoulder.y + rightShoulder.y) / 2,
@@ -448,33 +457,54 @@
           ),
         );
 
-        const verticalNorm = (shoulderCenter.y - handCenter.y) / torsoHeight;
-        const rawBeta = verticalNorm * BETA_SENSITIVITY;
+        // Measure hand position directly relative to the SHOULDER LINE center
+        const normHandPos = {
+          x: (shoulderCenter.x - handCenter.x) / shoulderWidth,
+          y: (shoulderCenter.y - handCenter.y) / torsoHeight,
+        };
+
+        const frameDisplacement = prevNormHandPos
+          ? Math.hypot(
+              normHandPos.x - prevNormHandPos.x,
+              normHandPos.y - prevNormHandPos.y,
+            )
+          : 0;
+        prevNormHandPos = normHandPos;
 
         const handednessSign = isLeftHanded ? -1 : 1;
-        const horizontalNorm =
-          ((hipCenter.x - handCenter.x) / shoulderWidth) * handednessSign;
-        const rawAlpha = horizontalNorm * ALPHA_SENSITIVITY;
 
-        const wristDx = (rightWrist.x - leftWrist.x) * handednessSign;
-        const wristDy = rightWrist.y - leftWrist.y;
-        const rawGamma = (Math.atan2(wristDy, wristDx) * 180) / Math.PI;
+        // 1. Alpha: Horizontal hand direction relative to shoulder line (-90° leg to +90° off)
+        const rawAlpha = normHandPos.x * handednessSign * ALPHA_SENSITIVITY;
+
+        // 2. Beta: Vertical hand height / lift relative to shoulder line
+        const rawBeta = normHandPos.y * BETA_SENSITIVITY;
+
+        // 3. Gamma: Shoulder line tilt angle (captures leaning into a drive vs leaning back to pull/cut)
+        const shoulderDx = (rightShoulder.x - leftShoulder.x) * handednessSign;
+        const shoulderDy = rightShoulder.y - leftShoulder.y;
+        const rawGamma = (Math.atan2(shoulderDy, shoulderDx) * 180) / Math.PI;
 
         const prevAlpha = smoothAlpha;
         const prevBeta = smoothBeta;
 
-        smoothAlpha =
-          SMOOTHING_FACTOR * rawAlpha + (1 - SMOOTHING_FACTOR) * smoothAlpha;
-        smoothBeta =
-          SMOOTHING_FACTOR * rawBeta + (1 - SMOOTHING_FACTOR) * smoothBeta;
-        smoothGamma =
-          SMOOTHING_FACTOR * rawGamma + (1 - SMOOTHING_FACTOR) * smoothGamma;
+        if (frameDisplacement >= FRAME_DEADZONE_NORM * 0.5) {
+          smoothAlpha =
+            SMOOTHING_FACTOR * rawAlpha + (1 - SMOOTHING_FACTOR) * smoothAlpha;
+          smoothBeta =
+            SMOOTHING_FACTOR * rawBeta + (1 - SMOOTHING_FACTOR) * smoothBeta;
+          smoothGamma =
+            SMOOTHING_FACTOR * rawGamma + (1 - SMOOTHING_FACTOR) * smoothGamma;
+        }
 
-        const dtSeconds = Math.max(0.001, dtMs / 1000);
+        const dtSeconds = Math.max(0.008, dtMs / 1000);
         const dAlpha = smoothAlpha - prevAlpha;
         const dBeta = smoothBeta - prevBeta;
-        const angularSpeed = Math.hypot(dAlpha, dBeta) / dtSeconds;
-        const virtualAcc = angularSpeed * ANGULAR_ACCEL_SCALE;
+
+        let virtualAcc = 0;
+        if (frameDisplacement >= FRAME_DEADZONE_NORM) {
+          const angularSpeed = Math.hypot(dAlpha, dBeta) / dtSeconds;
+          virtualAcc = angularSpeed * ANGULAR_ACCEL_SCALE;
+        }
 
         const currentOrientation = {
           alpha: smoothAlpha,
@@ -483,7 +513,13 @@
         };
 
         handleOrientationUpdate(currentOrientation);
-        handleMotionUpdate(virtualAcc, dBeta, dAlpha, currentOrientation);
+        handleMotionUpdate(
+          virtualAcc,
+          dBeta,
+          dAlpha,
+          normHandPos,
+          currentOrientation,
+        );
       }
 
       function handleOrientationUpdate(newOrientation) {
@@ -501,7 +537,7 @@
         }
 
         document.getElementById("output").innerText =
-          `α: ${latestOrientation.alpha.toFixed(1)}°  β: ${latestOrientation.beta.toFixed(1)}°  γ: ${latestOrientation.gamma.toFixed(1)}°`;
+          `Dir (α): ${latestOrientation.alpha.toFixed(1)}°  Lift (β): ${latestOrientation.beta.toFixed(1)}°  Shoulder (γ): ${latestOrientation.gamma.toFixed(1)}°`;
 
         if (isCalibrated) {
           const liveDelta = {
@@ -521,14 +557,21 @@
         }
       }
 
-      function handleMotionUpdate(acc, dBeta, dAlpha, currentOrientation) {
+      function handleMotionUpdate(
+        acc,
+        dBeta,
+        dAlpha,
+        normHandPos,
+        currentOrientation,
+      ) {
         document.getElementById("acceleration").innerText =
-          `Swing Speed: ${acc.toFixed(1)} | Phase: ${swingPhase}`;
+          `Swing Speed: ${acc.toFixed(1)} | State: ${swingPhase}`;
 
         if (isSwinging) {
           swingSamples.push({
             acc,
             dBeta,
+            normHandPos: { ...normHandPos },
             orientation: { ...currentOrientation },
           });
           return;
@@ -539,15 +582,12 @@
           return;
         }
 
+        // Backlift guard: raising hands slowly/upward above neutral stance doesn't trigger a swing
         const relativeBeta = isCalibrated
           ? currentOrientation.beta - calibratedNeutral.beta
           : currentOrientation.beta;
 
-        if (
-          relativeBeta > 25 &&
-          dBeta > 0.5 &&
-          acc < SWING_SPEED_THRESHOLD * 1.3
-        ) {
+        if (relativeBeta > 25 && dBeta > 0.5 && acc < 45) {
           swingPhase = "BACKLIFT";
           return;
         }
@@ -555,13 +595,14 @@
         const isForwardOrHorizontalSwing =
           dBeta < -0.8 || Math.abs(dAlpha) > 3.5;
 
-        if (acc < BLOCK_SPEED_THRESHOLD || !isForwardOrHorizontalSwing) {
+        if (acc < MIN_SWING_TRIGGER_SPEED || !isForwardOrHorizontalSwing) {
           if (swingPhase !== "BACKLIFT") swingPhase = "IDLE";
           return;
         }
 
         isSwinging = true;
         swingPhase = "SWINGING";
+        const swingStartPos = { ...normHandPos };
 
         const preSwingBaseline = isCalibrated
           ? calibratedNeutral
@@ -569,12 +610,32 @@
             ? idleOrientationBuffer[0]
             : { ...currentOrientation };
 
-        swingSamples = [{ acc, dBeta, orientation: { ...currentOrientation } }];
+        swingSamples = [
+          {
+            acc,
+            dBeta,
+            normHandPos: { ...normHandPos },
+            orientation: { ...currentOrientation },
+          },
+        ];
 
         setTimeout(() => {
           const peakSample = swingSamples.reduce((max, s) =>
             s.acc > max.acc ? s : max,
           );
+          const endSample = swingSamples[swingSamples.length - 1];
+
+          const netArc = Math.hypot(
+            endSample.normHandPos.x - swingStartPos.x,
+            endSample.normHandPos.y - swingStartPos.y,
+          );
+
+          if (netArc < MIN_NET_SWING_ARC) {
+            swingSamples = [];
+            isSwinging = false;
+            swingPhase = "IDLE";
+            return;
+          }
 
           const deltaAlpha = normalizeAngle(
             peakSample.orientation.alpha - preSwingBaseline.alpha,
@@ -586,15 +647,10 @@
             peakSample.orientation.gamma - preSwingBaseline.gamma,
           );
 
-          const isCrossBat = Math.abs(deltaAlpha) > 85;
-          const isDefensiveBlock = peakSample.acc < SWING_SPEED_THRESHOLD;
-          const isLofted = !isDefensiveBlock && peakSample.dBeta > 2.0;
-
+          // Send pure physical vectors (no rigid shot-type buckets!)
           socket.emit("swing", {
             batAcceleration: peakSample.acc,
-            shotType: isCrossBat,
-            isLofted: isLofted,
-            isDefensiveBlock: isDefensiveBlock,
+            verticalSlope: peakSample.dBeta,
             impactOrientation: {
               alpha: deltaAlpha,
               beta: deltaBeta,
@@ -602,12 +658,7 @@
             },
           });
 
-          triggerShotHudFeedback(
-            peakSample.acc,
-            isCrossBat,
-            isLofted,
-            isDefensiveBlock,
-          );
+          triggerShotHudFeedback(peakSample.acc, deltaAlpha);
 
           swingSamples = [];
           isSwinging = false;
@@ -709,6 +760,21 @@
           }
         }
 
+        // Draw prominent SHOULDER LINE (primary directional reference)
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(
+          landmarks[11].x * canvas.width,
+          landmarks[11].y * canvas.height,
+        );
+        ctx.lineTo(
+          landmarks[12].x * canvas.width,
+          landmarks[12].y * canvas.height,
+        );
+        ctx.stroke();
+
+        // Draw joint dots
         const keyIndices = [11, 12, 13, 14, 15, 16, 23, 24];
         ctx.fillStyle = isCalibrated ? "rgba(74, 222, 128, 0.65)" : "#4ade80";
         for (const idx of keyIndices) {
@@ -724,8 +790,9 @@
           ctx.fill();
         }
 
+        // Draw wrist bar
         ctx.strokeStyle = "#facc15";
-        ctx.lineWidth = 4;
+        ctx.lineWidth = 3;
         ctx.beginPath();
         ctx.moveTo(
           landmarks[15].x * canvas.width,
@@ -738,15 +805,16 @@
         ctx.stroke();
       }
 
-      function triggerShotHudFeedback(acc, isCrossBat, isLofted, isBlock) {
+      function triggerShotHudFeedback(acc, deltaAlpha) {
         const powerPct = Math.min(100, Math.round(acc));
-        let label = "DRIVE";
-        if (isBlock) label = "DEFENSIVE BLOCK";
-        else if (isCrossBat)
-          label = isLofted ? "LOFTED PULL / CUT" : "PULL / CUT";
-        else if (isLofted) label = "LOFTED DRIVE";
+        const dirSide =
+          deltaAlpha > 12
+            ? "OFF-SIDE"
+            : deltaAlpha < -12
+              ? "LEG-SIDE"
+              : "STRAIGHT";
 
-        shotCalloutEl.innerText = `${label} // ${powerPct}%`;
+        shotCalloutEl.innerText = `${dirSide} // POWER ${powerPct}%`;
         shotCalloutEl.classList.add("visible");
         hudStage.classList.add("shot-flash");
 
