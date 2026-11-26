@@ -1,4 +1,4 @@
-// public/js/phoneVisionController.js
+// public/js/PhoneVisionController.js
 import {
   PoseLandmarker,
   FilesetResolver,
@@ -29,6 +29,7 @@ export class PhoneVisionController {
   #lastVideoTime = -1;
   #lastFrameTimestamp = 0;
 
+  // Calibrated baseline includes body scale (shoulderWidth) for front/back foot detection
   #calibratedNeutral = null;
   #isCalibrated = false;
   #isCalibrating = false;
@@ -39,20 +40,19 @@ export class PhoneVisionController {
   #isSwinging = false;
   #inCoolDown = false;
   #swingSamples = [];
-  #idleBuffer = [];
 
   #smoothAlpha = 0;
   #smoothBeta = 0;
   #smoothGamma = 0;
   #prevHandCenter = null;
-  #prevNormHandPos = null;
+  #prevWristState = null;
 
-  // Balanced thresholds: blocks standing jitter, reliably triggers real swings
-  #SMOOTHING_FACTOR = 0.65;
-  #FRAME_DEADZONE_NORM = 0.025;
-  #MIN_NET_SWING_ARC = 0.08;
-  #MIN_SWING_TRIGGER_SPEED = 14;
-  #ANGULAR_ACCEL_SCALE = 0.25;
+  // Tuned thresholds
+  #SMOOTHING_FACTOR = 0.7;
+  #FRAME_DEADZONE_NORM = 0.02;
+  #MIN_NET_SWING_ARC = 0.055;
+  #MIN_SWING_TRIGGER_SPEED = 11;
+  #ANGULAR_ACCEL_SCALE = 0.26;
   #ALPHA_SENSITIVITY = 95;
   #BETA_SENSITIVITY = 95;
 
@@ -63,7 +63,6 @@ export class PhoneVisionController {
   #injectHud() {
     const style = document.createElement("style");
     style.textContent = `
-      /* Starts large & centered during pre-game calibration, then docks to corner PIP */
       #cast-vision-pip {
         position: fixed;
         top: 50%;
@@ -89,10 +88,14 @@ export class PhoneVisionController {
         bottom: 16px;
         right: 16px;
         transform: none;
-        width: 170px;
+        width: 175px;
         border-width: 2px;
         border-color: #38bdf8;
         z-index: 150;
+      }
+      #cast-vision-pip.swing-flash {
+        border-color: #4ade80 !important;
+        box-shadow: 0 0 24px rgba(74, 222, 128, 0.85) !important;
       }
       #cast-video, #cast-canvas {
         position: absolute;
@@ -194,9 +197,6 @@ export class PhoneVisionController {
     });
   }
 
-  /**
-   * Starts camera & waits for player to lock in stance BEFORE calling onReadyToPlay()
-   */
   async startWithPreGameCalibration(onReadyToPlay) {
     this.#onCalibratedCallback = onReadyToPlay;
     this.#isCalibrated = false;
@@ -273,7 +273,7 @@ export class PhoneVisionController {
         this.#processFrame(landmarks, dtMs);
       } else {
         this.#autoCalibrateTimerMs = 0;
-        this.#prevNormHandPos = null;
+        this.#prevWristState = null;
         this.#drawStanceBox(false, 0);
         if (!this.#isCalibrated)
           this.#statusEl.innerText = "Step into camera view";
@@ -358,11 +358,12 @@ export class PhoneVisionController {
     const lh = landmarks[23];
     const rh = landmarks[24];
 
-    if ((lw.visibility ?? 1) < 0.45 || (rw.visibility ?? 1) < 0.45) return;
+    const lwVis = lw.visibility ?? 1;
+    const rwVis = rw.visibility ?? 1;
+    if (lwVis < 0.35 && rwVis < 0.35) return;
 
     const shoulderCenter = { x: (ls.x + rs.x) / 2, y: (ls.y + rs.y) / 2 };
     const hipCenter = { x: (lh.x + rh.x) / 2, y: (lh.y + rh.y) / 2 };
-    const handCenter = { x: (lw.x + rw.x) / 2, y: (lw.y + rw.y) / 2 };
 
     const torsoHeight = Math.max(
       0.05,
@@ -373,29 +374,53 @@ export class PhoneVisionController {
     );
     const shoulderWidth = Math.max(0.05, Math.hypot(ls.x - rs.x, ls.y - rs.y));
 
-    const normHandPos = {
-      x: (shoulderCenter.x - handCenter.x) / shoulderWidth,
-      y: (shoulderCenter.y - handCenter.y) / torsoHeight,
+    // Track left & right wrists individually relative to shoulder center
+    const leftWristNorm = {
+      x: (shoulderCenter.x - lw.x) / shoulderWidth,
+      y: (shoulderCenter.y - lw.y) / torsoHeight,
+    };
+    const rightWristNorm = {
+      x: (shoulderCenter.x - rw.x) / shoulderWidth,
+      y: (shoulderCenter.y - rw.y) / torsoHeight,
     };
 
-    const frameDisplacement = this.#prevNormHandPos
+    // Weight toward the visible/lead wrist if one wrist dips briefly
+    const leadWeight =
+      lwVis >= 0.35 && rwVis >= 0.35 ? 0.5 : lwVis > rwVis ? 1.0 : 0.0;
+
+    const normHandPos = {
+      x: leftWristNorm.x * leadWeight + rightWristNorm.x * (1 - leadWeight),
+      y: leftWristNorm.y * leadWeight + rightWristNorm.y * (1 - leadWeight),
+    };
+
+    // Compute wrist-to-wrist bat-handle angle (captures bat face open/close & follow-through direction)
+    const sign = this.#isLeftHanded ? -1 : 1;
+    const wristVectorX = (rw.x - lw.x) * sign;
+    const wristVectorY = rw.y - lw.y;
+    const wristAngleDeg =
+      lwVis >= 0.35 && rwVis >= 0.35
+        ? (Math.atan2(wristVectorY, wristVectorX) * 180) / Math.PI
+        : 0;
+
+    const frameDisplacement = this.#prevWristState
       ? Math.hypot(
-          normHandPos.x - this.#prevNormHandPos.x,
-          normHandPos.y - this.#prevNormHandPos.y,
+          normHandPos.x - this.#prevWristState.x,
+          normHandPos.y - this.#prevWristState.y,
         )
       : 0;
-    this.#prevNormHandPos = normHandPos;
+    this.#prevWristState = { ...normHandPos };
 
-    const sign = this.#isLeftHanded ? -1 : 1;
+    // Blend hand displacement (75%) + wrist-handle angle (25%) for true shot direction
+    const rawAlpha =
+      normHandPos.x * sign * this.#ALPHA_SENSITIVITY + wristAngleDeg * 0.25;
     const rawBeta = normHandPos.y * this.#BETA_SENSITIVITY;
-    const rawAlpha = normHandPos.x * sign * this.#ALPHA_SENSITIVITY;
     const rawGamma =
       (Math.atan2(rs.y - ls.y, (rs.x - ls.x) * sign) * 180) / Math.PI;
 
     const prevAlpha = this.#smoothAlpha;
     const prevBeta = this.#smoothBeta;
 
-    if (frameDisplacement >= this.#FRAME_DEADZONE_NORM * 0.5) {
+    if (frameDisplacement >= this.#FRAME_DEADZONE_NORM * 0.4) {
       this.#smoothAlpha =
         this.#SMOOTHING_FACTOR * rawAlpha +
         (1 - this.#SMOOTHING_FACTOR) * this.#smoothAlpha;
@@ -417,19 +442,25 @@ export class PhoneVisionController {
         (Math.hypot(dAlpha, dBeta) / dtSeconds) * this.#ANGULAR_ACCEL_SCALE;
     }
 
+    // Footwork detection (front-foot stride increases apparent shoulderWidth; back-foot shrinks it)
+    let footwork = "CREASE";
+    if (this.#isCalibrated && this.#calibratedNeutral.shoulderWidth > 0) {
+      const scaleRatio = shoulderWidth / this.#calibratedNeutral.shoulderWidth;
+      if (scaleRatio > 1.12) footwork = "FRONT_FOOT";
+      else if (scaleRatio < 0.9) footwork = "BACK_FOOT";
+    }
+
     const currentOrientation = {
       alpha: this.#smoothAlpha,
       beta: this.#smoothBeta,
       gamma: this.#smoothGamma,
+      shoulderWidth,
+      footwork,
+      wrists: { left: leftWristNorm, right: rightWristNorm },
     };
 
     if (this.#isCalibrating) {
       this.#calibrationSamples.push({ ...currentOrientation });
-    }
-
-    if (!this.#isSwinging) {
-      this.#idleBuffer.push({ ...currentOrientation });
-      if (this.#idleBuffer.length > 10) this.#idleBuffer.shift();
     }
 
     const liveOrientation = this.#isCalibrated
@@ -459,7 +490,6 @@ export class PhoneVisionController {
     }
 
     if (this.#inCoolDown || !this.#isCalibrated) return;
-
     if (virtualAcc < this.#MIN_SWING_TRIGGER_SPEED) return;
 
     this.#isSwinging = true;
@@ -489,9 +519,16 @@ export class PhoneVisionController {
         netArc >= this.#MIN_NET_SWING_ARC &&
         currentGameState === game_state.PLAYING
       ) {
+        // Directional vector from swing start -> end wrist positions (where hands actually went!)
+        const handTravelX =
+          (end.normHandPos.x - startPos.x) * (this.#isLeftHanded ? -1 : 1);
+        const handTravelY = end.normHandPos.y - startPos.y;
+
         const swingPayload = {
           batAcceleration: peak.acc,
           verticalSlope: peak.dBeta,
+          footwork: peak.orientation.footwork,
+          handTravelVector: { x: handTravelX, y: handTravelY },
           impactOrientation: {
             alpha: this.#normalizeAngle(
               peak.orientation.alpha - baseline.alpha,
@@ -503,6 +540,13 @@ export class PhoneVisionController {
           },
         };
 
+        this.#containerEl.classList.add("swing-flash");
+        this.#statusEl.innerText = `${swingPayload.footwork.replace("_", " ")} // PWR ${Math.round(peak.acc)}`;
+        setTimeout(() => {
+          this.#containerEl.classList.remove("swing-flash");
+          if (this.#isCalibrated) this.#statusEl.innerText = "READY";
+        }, 500);
+
         Bat.instance.updateRotationData(swingPayload.impactOrientation);
         Bat.instance.checkSwing(Ball.instance, peak.acc, swingPayload);
       }
@@ -512,8 +556,8 @@ export class PhoneVisionController {
       this.#inCoolDown = true;
       setTimeout(() => {
         this.#inCoolDown = false;
-      }, 380);
-    }, 60);
+      }, 350);
+    }, 55);
   }
 
   calibrate() {
@@ -533,23 +577,24 @@ export class PhoneVisionController {
           alpha: acc.alpha + s.alpha,
           beta: acc.beta + s.beta,
           gamma: acc.gamma + s.gamma,
+          shoulderWidth: acc.shoulderWidth + s.shoulderWidth,
         }),
-        { alpha: 0, beta: 0, gamma: 0 },
+        { alpha: 0, beta: 0, gamma: 0, shoulderWidth: 0 },
       );
       const n = this.#calibrationSamples.length;
       this.#calibratedNeutral = {
         alpha: sum.alpha / n,
         beta: sum.beta / n,
         gamma: sum.gamma / n,
+        shoulderWidth: sum.shoulderWidth / n,
       };
       this.#isCalibrated = true;
 
       this.#video.classList.add("dimmed");
       this.#containerEl.classList.add("docked");
-      this.#statusEl.innerText = "LOCKED IN";
+      this.#statusEl.innerText = "READY";
       this.#statusEl.style.color = "#4ade80";
 
-      // Trigger game start now that pre-game calibration is complete!
       if (this.#onCalibratedCallback) {
         const cb = this.#onCalibratedCallback;
         this.#onCalibratedCallback = null;
@@ -585,6 +630,8 @@ export class PhoneVisionController {
 
   #drawOverlay(landmarks, inBox) {
     this.#drawStanceBox(inBox, Math.min(1, this.#autoCalibrateTimerMs / 1400));
+
+    // Shoulder line (Cyan)
     this.#ctx.strokeStyle = "#38bdf8";
     this.#ctx.lineWidth = 3;
     this.#ctx.beginPath();
@@ -597,5 +644,42 @@ export class PhoneVisionController {
       landmarks[12].y * this.#canvas.height,
     );
     this.#ctx.stroke();
+
+    // Wrist-to-wrist bat handle line (Gold)
+    this.#ctx.strokeStyle = "#facc15";
+    this.#ctx.lineWidth = 3;
+    this.#ctx.beginPath();
+    this.#ctx.moveTo(
+      landmarks[15].x * this.#canvas.width,
+      landmarks[15].y * this.#canvas.height,
+    );
+    this.#ctx.lineTo(
+      landmarks[16].x * this.#canvas.width,
+      landmarks[16].y * this.#canvas.height,
+    );
+    this.#ctx.stroke();
+
+    // Individual wrist dots (Left = Green, Right = Magenta) so you can see both hands tracked
+    this.#ctx.fillStyle = "#4ade80";
+    this.#ctx.beginPath();
+    this.#ctx.arc(
+      landmarks[15].x * this.#canvas.width,
+      landmarks[15].y * this.#canvas.height,
+      4,
+      0,
+      2 * Math.PI,
+    );
+    this.#ctx.fill();
+
+    this.#ctx.fillStyle = "#f472b6";
+    this.#ctx.beginPath();
+    this.#ctx.arc(
+      landmarks[16].x * this.#canvas.width,
+      landmarks[16].y * this.#canvas.height,
+      4,
+      0,
+      2 * Math.PI,
+    );
+    this.#ctx.fill();
   }
 }
