@@ -21,6 +21,7 @@ export class PhoneVisionController {
   #canvas;
   #ctx;
   #statusEl;
+  #stepBadgeEl;
   #containerEl;
   #onCalibratedCallback = null;
 
@@ -29,10 +30,14 @@ export class PhoneVisionController {
   #lastVideoTime = -1;
   #lastFrameTimestamp = 0;
 
-  // Calibrated baseline includes body scale (shoulderWidth) for front/back foot detection
-  #calibratedNeutral = null;
-  #isCalibrated = false;
-  #isCalibrating = false;
+  // 2-Step Calibration State:
+  // "STEP_1_FRONT" -> captures true anatomical shoulderWidth, torsoHeight, armLength
+  // "STEP_2_STANCE" -> captures side-on neutral hand guard & lead-shoulder/hip anchor
+  // "LOCKED" -> ready to play
+  #calPhase = "STEP_1_FRONT";
+  #bodyMetrics = null; // { trueShoulderWidth, trueTorsoHeight, trueArmLength }
+  #stanceNeutral = null; // { alpha, beta, gamma, leadShoulderX, hipCenterX, apparentShoulderWidth }
+  #isSampling = false;
   #calibrationSamples = [];
   #autoCalibrateTimerMs = 0;
 
@@ -53,7 +58,7 @@ export class PhoneVisionController {
   #MIN_NET_SWING_ARC = 0.055;
   #MIN_SWING_TRIGGER_SPEED = 11;
   #ANGULAR_ACCEL_SCALE = 0.26;
-  #ALPHA_SENSITIVITY = 95;
+  #ALPHA_SENSITIVITY = 105;
   #BETA_SENSITIVITY = 95;
 
   constructor() {
@@ -68,7 +73,7 @@ export class PhoneVisionController {
         top: 50%;
         left: 50%;
         transform: translate(-50%, -50%);
-        width: min(90vw, 440px);
+        width: min(92vw, 460px);
         aspect-ratio: 4 / 3;
         border-radius: 16px;
         overflow: hidden;
@@ -109,12 +114,31 @@ export class PhoneVisionController {
       #cast-video.dimmed {
         opacity: 0.3;
       }
+      #cast-step-badge {
+        position: absolute;
+        top: 44px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: rgba(2, 132, 199, 0.92);
+        color: #fff;
+        font-size: 12px;
+        font-weight: 800;
+        letter-spacing: 0.8px;
+        padding: 4px 12px;
+        border-radius: 999px;
+        pointer-events: none;
+        white-space: nowrap;
+        z-index: 4;
+      }
+      #cast-vision-pip.docked #cast-step-badge {
+        display: none;
+      }
       #cast-pip-status {
         position: absolute;
         bottom: 10px;
         left: 10px;
         right: 10px;
-        background: rgba(15, 23, 42, 0.9);
+        background: rgba(15, 23, 42, 0.92);
         color: #fbbf24;
         font-size: 14px;
         font-weight: 700;
@@ -170,6 +194,7 @@ export class PhoneVisionController {
         <button class="cast-mini-btn" id="cast-recal-btn">Recalibrate</button>
         <button class="cast-mini-btn" id="cast-hand-btn">Right-Handed</button>
       </div>
+      <div id="cast-step-badge">STEP 1 OF 2: BODY SCALE</div>
       <div id="cast-pip-status">Starting camera...</div>
     `;
     document.body.appendChild(pip);
@@ -179,32 +204,48 @@ export class PhoneVisionController {
     this.#canvas = document.getElementById("cast-canvas");
     this.#ctx = this.#canvas.getContext("2d");
     this.#statusEl = document.getElementById("cast-pip-status");
+    this.#stepBadgeEl = document.getElementById("cast-step-badge");
 
     document.getElementById("cast-recal-btn").addEventListener("click", () => {
-      this.#isCalibrated = false;
-      this.#video.classList.remove("dimmed");
-      this.#containerEl.classList.remove("docked");
-      this.calibrate();
+      this.#resetCalibrationFlow();
     });
 
     const handBtn = document.getElementById("cast-hand-btn");
     handBtn.addEventListener("click", () => {
       this.#isLeftHanded = !this.#isLeftHanded;
       handBtn.innerText = this.#isLeftHanded ? "Left-Handed" : "Right-Handed";
-      this.#isCalibrated = false;
+      // Keep Step 1 body scale if already measured; just re-lock Step 2 side-on stance!
+      if (this.#bodyMetrics) {
+        this.#calPhase = "STEP_2_STANCE";
+        this.#stepBadgeEl.innerText = "STEP 2 OF 2: BATTING STANCE";
+        this.#statusEl.innerText = "Take your side-on batting guard";
+        this.#statusEl.style.color = "#fbbf24";
+      } else {
+        this.#resetCalibrationFlow();
+      }
       this.#video.classList.remove("dimmed");
       this.#containerEl.classList.remove("docked");
     });
   }
 
+  #resetCalibrationFlow() {
+    this.#calPhase = "STEP_1_FRONT";
+    this.#bodyMetrics = null;
+    this.#stanceNeutral = null;
+    this.#autoCalibrateTimerMs = 0;
+    this.#stepBadgeEl.innerText = "STEP 1 OF 2: BODY SCALE";
+    this.#statusEl.innerText = "Face camera straight-on inside box";
+    this.#statusEl.style.color = "#fbbf24";
+    this.#video.classList.remove("dimmed");
+    this.#containerEl.classList.remove("docked");
+  }
+
   async startWithPreGameCalibration(onReadyToPlay) {
     this.#onCalibratedCallback = onReadyToPlay;
-    this.#isCalibrated = false;
-    this.#containerEl.classList.remove("docked");
+    this.#resetCalibrationFlow();
     this.#containerEl.classList.add("active");
 
     if (this.#cameraStarted) {
-      this.#statusEl.innerText = "Step into the box & hold stance to start";
       return;
     }
 
@@ -241,8 +282,7 @@ export class PhoneVisionController {
         numPoses: 1,
       });
 
-      this.#statusEl.innerText =
-        "Step back until your torso fits inside the box";
+      this.#statusEl.innerText = "STEP 1: Face camera straight-on in box";
       this.#lastFrameTimestamp = performance.now();
       requestAnimationFrame(() => this.#trackingLoop());
     } catch (err) {
@@ -268,22 +308,24 @@ export class PhoneVisionController {
 
       if (results.landmarks && results.landmarks.length > 0) {
         const landmarks = results.landmarks[0];
-        const inBox = this.#evaluateFraming(landmarks, dtMs);
+        const inBox = this.#evaluateTwoStepCalibration(landmarks, dtMs);
         this.#drawOverlay(landmarks, inBox);
         this.#processFrame(landmarks, dtMs);
       } else {
         this.#autoCalibrateTimerMs = 0;
         this.#prevWristState = null;
         this.#drawStanceBox(false, 0);
-        if (!this.#isCalibrated)
+        if (this.#calPhase !== "LOCKED") {
           this.#statusEl.innerText = "Step into camera view";
+        }
       }
     }
 
     requestAnimationFrame(() => this.#trackingLoop());
   }
 
-  #evaluateFraming(landmarks, dtMs) {
+  // --- 2-Step Calibration Evaluator ---
+  #evaluateTwoStepCalibration(landmarks, dtMs) {
     const ls = landmarks[11];
     const rs = landmarks[12];
     const lh = landmarks[23];
@@ -291,36 +333,86 @@ export class PhoneVisionController {
     const lw = landmarks[15];
     const rw = landmarks[16];
 
-    const visible =
-      (ls.visibility ?? 1) > 0.6 &&
-      (rs.visibility ?? 1) > 0.6 &&
-      (lh.visibility ?? 1) > 0.6 &&
-      (rh.visibility ?? 1) > 0.6;
-
     const hipCenterX = (lh.x + rh.x) / 2;
     const shoulderWidth = Math.hypot(ls.x - rs.x, ls.y - rs.y);
-    const inBox =
-      visible &&
-      hipCenterX > 0.25 &&
-      hipCenterX < 0.75 &&
-      shoulderWidth > 0.14 &&
-      shoulderWidth < 0.5;
-
     const handCenter = { x: (lw.x + rw.x) / 2, y: (lw.y + rw.y) / 2 };
 
-    if (!this.#isCalibrated && !this.#isCalibrating) {
-      if (!visible) {
+    if (this.#isSampling || this.#calPhase === "LOCKED") {
+      return true;
+    }
+
+    // STEP 1: Front-facing square pose to measure true anatomical shoulderWidth & torsoHeight
+    if (this.#calPhase === "STEP_1_FRONT") {
+      const bothShouldersVisible =
+        (ls.visibility ?? 1) > 0.65 &&
+        (rs.visibility ?? 1) > 0.65 &&
+        (lh.visibility ?? 1) > 0.6 &&
+        (rh.visibility ?? 1) > 0.6;
+
+      const centered = hipCenterX > 0.25 && hipCenterX < 0.75;
+      // Square-on requires visible horizontal separation between shoulders (> 0.16)
+      const squareOnDistance = shoulderWidth > 0.16 && shoulderWidth < 0.52;
+      const readyStep1 = bothShouldersVisible && centered && squareOnDistance;
+
+      if (!bothShouldersVisible) {
         this.#autoCalibrateTimerMs = 0;
-        this.#statusEl.innerText = "Step back so shoulders & hips show";
-      } else if (shoulderWidth >= 0.5) {
+        this.#statusEl.innerText =
+          "Face camera squarely (shoulders & hips visible)";
+      } else if (shoulderWidth >= 0.52) {
         this.#autoCalibrateTimerMs = 0;
         this.#statusEl.innerText = "Too close — step back slightly";
-      } else if (shoulderWidth <= 0.14) {
+      } else if (shoulderWidth <= 0.16) {
         this.#autoCalibrateTimerMs = 0;
-        this.#statusEl.innerText = "Too far — step closer";
-      } else if (hipCenterX <= 0.25 || hipCenterX >= 0.75) {
+        this.#statusEl.innerText =
+          "Turn squarely toward camera (or step closer)";
+      } else if (!centered) {
         this.#autoCalibrateTimerMs = 0;
-        this.#statusEl.innerText = "Center yourself in the box";
+        this.#statusEl.innerText = "Center yourself inside the box";
+      } else {
+        const handMove = this.#prevHandCenter
+          ? Math.hypot(
+              handCenter.x - this.#prevHandCenter.x,
+              handCenter.y - this.#prevHandCenter.y,
+            )
+          : 0;
+        if (handMove < 0.02) {
+          this.#autoCalibrateTimerMs += dtMs;
+          const pct = Math.min(
+            100,
+            Math.round((this.#autoCalibrateTimerMs / 1200) * 100),
+          );
+          this.#statusEl.innerText = `Step 1: Hold square-on... ${pct}%`;
+          if (this.#autoCalibrateTimerMs >= 1200) {
+            this.#autoCalibrateTimerMs = 0;
+            this.#captureStep1BodyScale();
+          }
+        } else {
+          this.#autoCalibrateTimerMs = 0;
+          this.#statusEl.innerText = "Hold still to measure body scale...";
+        }
+      }
+
+      this.#prevHandCenter = handCenter;
+      return readyStep1;
+    }
+
+    // STEP 2: Side-on batting stance (allows 90° side-on where back shoulder is occluded!)
+    if (this.#calPhase === "STEP_2_STANCE") {
+      // Only require lead shoulder + at least one hip + hands visible (no minimum shoulderWidth!)
+      const leadShoulder = this.#isLeftHanded ? rs : ls;
+      const bodyVisible =
+        (leadShoulder.visibility ?? 1) > 0.55 &&
+        ((lh.visibility ?? 1) > 0.5 || (rh.visibility ?? 1) > 0.5);
+
+      const centered = hipCenterX > 0.22 && hipCenterX < 0.78;
+      const readyStep2 = bodyVisible && centered;
+
+      if (!bodyVisible) {
+        this.#autoCalibrateTimerMs = 0;
+        this.#statusEl.innerText = "Keep lead shoulder & hips inside box";
+      } else if (!centered) {
+        this.#autoCalibrateTimerMs = 0;
+        this.#statusEl.innerText = "Center your batting stance in the box";
       } else {
         const handMove = this.#prevHandCenter
           ? Math.hypot(
@@ -332,22 +424,24 @@ export class PhoneVisionController {
           this.#autoCalibrateTimerMs += dtMs;
           const pct = Math.min(
             100,
-            Math.round((this.#autoCalibrateTimerMs / 1400) * 100),
+            Math.round((this.#autoCalibrateTimerMs / 1300) * 100),
           );
-          this.#statusEl.innerText = `Hold batting stance still... ${pct}%`;
-          if (this.#autoCalibrateTimerMs >= 1400) {
+          this.#statusEl.innerText = `Step 2: Hold batting guard... ${pct}%`;
+          if (this.#autoCalibrateTimerMs >= 1300) {
             this.#autoCalibrateTimerMs = 0;
-            this.calibrate();
+            this.#captureStep2StanceNeutral();
           }
         } else {
           this.#autoCalibrateTimerMs = 0;
-          this.#statusEl.innerText = "Hold hands still to lock in";
+          this.#statusEl.innerText = "Take side-on batting guard & hold still";
         }
       }
+
+      this.#prevHandCenter = handCenter;
+      return readyStep2;
     }
 
-    this.#prevHandCenter = handCenter;
-    return inBox;
+    return true;
   }
 
   #processFrame(landmarks, dtMs) {
@@ -362,29 +456,42 @@ export class PhoneVisionController {
     const rwVis = rw.visibility ?? 1;
     if (lwVis < 0.35 && rwVis < 0.35) return;
 
+    // Anchor on lead shoulder (front shoulder facing bowler) so 90° side-on never loses its anchor
+    // Right-handed batter: Left shoulder (11) is front/lead shoulder; Left-handed: Right shoulder (12)
+    const leadShoulder = this.#isLeftHanded ? rs : ls;
     const shoulderCenter = { x: (ls.x + rs.x) / 2, y: (ls.y + rs.y) / 2 };
     const hipCenter = { x: (lh.x + rh.x) / 2, y: (lh.y + rh.y) / 2 };
 
-    const torsoHeight = Math.max(
+    const rawTorsoHeight = Math.max(
       0.05,
       Math.hypot(
         shoulderCenter.x - hipCenter.x,
         shoulderCenter.y - hipCenter.y,
       ),
     );
-    const shoulderWidth = Math.max(0.05, Math.hypot(ls.x - rs.x, ls.y - rs.y));
+    const rawShoulderWidth = Math.max(
+      0.02,
+      Math.hypot(ls.x - rs.x, ls.y - rs.y),
+    );
 
-    // Track left & right wrists individually relative to shoulder center
+    // Use TRUE anatomical scale from Step 1 once captured (prevents side-on division blowup!)
+    const scaleWidth =
+      this.#bodyMetrics?.trueShoulderWidth || Math.max(0.16, rawShoulderWidth);
+    const scaleHeight = this.#bodyMetrics?.trueTorsoHeight || rawTorsoHeight;
+
+    // Anchor horizontal wrist displacement relative to lead shoulder (stable even at 90° side-on)
+    const anchorX = this.#bodyMetrics ? leadShoulder.x : shoulderCenter.x;
+    const anchorY = this.#bodyMetrics ? leadShoulder.y : shoulderCenter.y;
+
     const leftWristNorm = {
-      x: (shoulderCenter.x - lw.x) / shoulderWidth,
-      y: (shoulderCenter.y - lw.y) / torsoHeight,
+      x: (anchorX - lw.x) / scaleWidth,
+      y: (anchorY - lw.y) / scaleHeight,
     };
     const rightWristNorm = {
-      x: (shoulderCenter.x - rw.x) / shoulderWidth,
-      y: (shoulderCenter.y - rw.y) / torsoHeight,
+      x: (anchorX - rw.x) / scaleWidth,
+      y: (anchorY - rw.y) / scaleHeight,
     };
 
-    // Weight toward the visible/lead wrist if one wrist dips briefly
     const leadWeight =
       lwVis >= 0.35 && rwVis >= 0.35 ? 0.5 : lwVis > rwVis ? 1.0 : 0.0;
 
@@ -393,7 +500,6 @@ export class PhoneVisionController {
       y: leftWristNorm.y * leadWeight + rightWristNorm.y * (1 - leadWeight),
     };
 
-    // Compute wrist-to-wrist bat-handle angle (captures bat face open/close & follow-through direction)
     const sign = this.#isLeftHanded ? -1 : 1;
     const wristVectorX = (rw.x - lw.x) * sign;
     const wristVectorY = rw.y - lw.y;
@@ -410,7 +516,6 @@ export class PhoneVisionController {
       : 0;
     this.#prevWristState = { ...normHandPos };
 
-    // Blend hand displacement (75%) + wrist-handle angle (25%) for true shot direction
     const rawAlpha =
       normHandPos.x * sign * this.#ALPHA_SENSITIVITY + wristAngleDeg * 0.25;
     const rawBeta = normHandPos.y * this.#BETA_SENSITIVITY;
@@ -442,40 +547,49 @@ export class PhoneVisionController {
         (Math.hypot(dAlpha, dBeta) / dtSeconds) * this.#ANGULAR_ACCEL_SCALE;
     }
 
-    // Footwork detection (front-foot stride increases apparent shoulderWidth; back-foot shrinks it)
+    // Side-on Footwork Detection:
+    // Moving lead shoulder/hips forward toward bowler (in X) = FRONT_FOOT; rocking back = BACK_FOOT
     let footwork = "CREASE";
-    if (this.#isCalibrated && this.#calibratedNeutral.shoulderWidth > 0) {
-      const scaleRatio = shoulderWidth / this.#calibratedNeutral.shoulderWidth;
-      if (scaleRatio > 1.12) footwork = "FRONT_FOOT";
-      else if (scaleRatio < 0.9) footwork = "BACK_FOOT";
+    if (
+      this.#calPhase === "LOCKED" &&
+      this.#stanceNeutral &&
+      this.#bodyMetrics
+    ) {
+      const forwardShiftNorm =
+        ((this.#stanceNeutral.leadShoulderX - leadShoulder.x) * sign) /
+        this.#bodyMetrics.trueShoulderWidth;
+      if (forwardShiftNorm > 0.22) footwork = "FRONT_FOOT";
+      else if (forwardShiftNorm < -0.2) footwork = "BACK_FOOT";
     }
 
-    const currentOrientation = {
+    const sampleSnapshot = {
       alpha: this.#smoothAlpha,
       beta: this.#smoothBeta,
       gamma: this.#smoothGamma,
-      shoulderWidth,
+      rawShoulderWidth,
+      rawTorsoHeight,
+      leadShoulderX: leadShoulder.x,
       footwork,
-      wrists: { left: leftWristNorm, right: rightWristNorm },
     };
 
-    if (this.#isCalibrating) {
-      this.#calibrationSamples.push({ ...currentOrientation });
+    if (this.#isSampling) {
+      this.#calibrationSamples.push(sampleSnapshot);
     }
 
-    const liveOrientation = this.#isCalibrated
+    const isLocked = this.#calPhase === "LOCKED" && this.#stanceNeutral;
+    const liveOrientation = isLocked
       ? {
           alpha: this.#normalizeAngle(
-            currentOrientation.alpha - this.#calibratedNeutral.alpha,
+            sampleSnapshot.alpha - this.#stanceNeutral.alpha,
           ),
           beta: this.#normalizeAngle(
-            currentOrientation.beta - this.#calibratedNeutral.beta,
+            sampleSnapshot.beta - this.#stanceNeutral.beta,
           ),
           gamma: this.#normalizeAngle(
-            currentOrientation.gamma - this.#calibratedNeutral.gamma,
+            sampleSnapshot.gamma - this.#stanceNeutral.gamma,
           ),
         }
-      : currentOrientation;
+      : sampleSnapshot;
 
     Bat.instance.updateRotationData(liveOrientation);
 
@@ -484,24 +598,24 @@ export class PhoneVisionController {
         acc: virtualAcc,
         dBeta,
         normHandPos: { ...normHandPos },
-        orientation: { ...currentOrientation },
+        orientation: sampleSnapshot,
       });
       return;
     }
 
-    if (this.#inCoolDown || !this.#isCalibrated) return;
+    if (this.#inCoolDown || !isLocked) return;
     if (virtualAcc < this.#MIN_SWING_TRIGGER_SPEED) return;
 
     this.#isSwinging = true;
     const startPos = { ...normHandPos };
-    const baseline = this.#calibratedNeutral;
+    const baseline = this.#stanceNeutral;
 
     this.#swingSamples = [
       {
         acc: virtualAcc,
         dBeta,
         normHandPos: { ...normHandPos },
-        orientation: { ...currentOrientation },
+        orientation: sampleSnapshot,
       },
     ];
 
@@ -519,7 +633,6 @@ export class PhoneVisionController {
         netArc >= this.#MIN_NET_SWING_ARC &&
         currentGameState === game_state.PLAYING
       ) {
-        // Directional vector from swing start -> end wrist positions (where hands actually went!)
         const handTravelX =
           (end.normHandPos.x - startPos.x) * (this.#isLeftHanded ? -1 : 1);
         const handTravelY = end.normHandPos.y - startPos.y;
@@ -544,7 +657,7 @@ export class PhoneVisionController {
         this.#statusEl.innerText = `${swingPayload.footwork.replace("_", " ")} // PWR ${Math.round(peak.acc)}`;
         setTimeout(() => {
           this.#containerEl.classList.remove("swing-flash");
-          if (this.#isCalibrated) this.#statusEl.innerText = "READY";
+          if (this.#calPhase === "LOCKED") this.#statusEl.innerText = "READY";
         }, 500);
 
         Bat.instance.updateRotationData(swingPayload.impactOrientation);
@@ -560,35 +673,76 @@ export class PhoneVisionController {
     }, 55);
   }
 
-  calibrate() {
-    if (this.#isCalibrating) return;
-    this.#isCalibrating = true;
+  // Step 1 Capture: True anatomical shoulder width & torso height
+  #captureStep1BodyScale() {
+    if (this.#isSampling) return;
+    this.#isSampling = true;
     this.#calibrationSamples = [];
-    this.#statusEl.innerText = "Locking stance...";
+    this.#statusEl.innerText = "Measuring body scale...";
 
     setTimeout(() => {
-      this.#isCalibrating = false;
+      this.#isSampling = false;
       if (this.#calibrationSamples.length === 0) {
-        this.#statusEl.innerText = "No pose found — try again";
+        this.#statusEl.innerText = "No pose found — face camera squarely";
         return;
       }
+
+      const n = this.#calibrationSamples.length;
+      const sum = this.#calibrationSamples.reduce(
+        (acc, s) => ({
+          w: acc.w + s.rawShoulderWidth,
+          h: acc.h + s.rawTorsoHeight,
+        }),
+        { w: 0, h: 0 },
+      );
+
+      this.#bodyMetrics = {
+        trueShoulderWidth: sum.w / n,
+        trueTorsoHeight: sum.h / n,
+      };
+
+      // Advance to Step 2: Side-on Batting Stance
+      this.#calPhase = "STEP_2_STANCE";
+      this.#stepBadgeEl.innerText = "STEP 2 OF 2: BATTING STANCE";
+      this.#stepBadgeEl.style.background = "rgba(16, 185, 129, 0.92)";
+      this.#statusEl.innerText =
+        "Great! Now turn side-on into your batting stance";
+      this.#statusEl.style.color = "#4ade80";
+    }, 450);
+  }
+
+  // Step 2 Capture: Side-on neutral batting stance & crease anchor
+  #captureStep2StanceNeutral() {
+    if (this.#isSampling) return;
+    this.#isSampling = true;
+    this.#calibrationSamples = [];
+    this.#statusEl.innerText = "Locking batting stance...";
+
+    setTimeout(() => {
+      this.#isSampling = false;
+      if (this.#calibrationSamples.length === 0) {
+        this.#statusEl.innerText = "No pose found — hold batting stance";
+        return;
+      }
+
+      const n = this.#calibrationSamples.length;
       const sum = this.#calibrationSamples.reduce(
         (acc, s) => ({
           alpha: acc.alpha + s.alpha,
           beta: acc.beta + s.beta,
           gamma: acc.gamma + s.gamma,
-          shoulderWidth: acc.shoulderWidth + s.shoulderWidth,
+          leadShoulderX: acc.leadShoulderX + s.leadShoulderX,
         }),
-        { alpha: 0, beta: 0, gamma: 0, shoulderWidth: 0 },
+        { alpha: 0, beta: 0, gamma: 0, leadShoulderX: 0 },
       );
-      const n = this.#calibrationSamples.length;
-      this.#calibratedNeutral = {
+
+      this.#stanceNeutral = {
         alpha: sum.alpha / n,
         beta: sum.beta / n,
         gamma: sum.gamma / n,
-        shoulderWidth: sum.shoulderWidth / n,
+        leadShoulderX: sum.leadShoulderX / n,
       };
-      this.#isCalibrated = true;
+      this.#calPhase = "LOCKED";
 
       this.#video.classList.add("dimmed");
       this.#containerEl.classList.add("docked");
@@ -600,7 +754,7 @@ export class PhoneVisionController {
         this.#onCalibratedCallback = null;
         setTimeout(() => cb(), 600);
       }
-    }, 500);
+    }, 450);
   }
 
   #normalizeAngle(angle) {
@@ -609,27 +763,32 @@ export class PhoneVisionController {
   }
 
   #drawStanceBox(inBox, progress) {
-    const boxW = this.#canvas.width * 0.5;
-    const boxH = this.#canvas.height * 0.78;
+    const boxW = this.#canvas.width * 0.52;
+    const boxH = this.#canvas.height * 0.8;
     const boxX = (this.#canvas.width - boxW) / 2;
     const boxY = (this.#canvas.height - boxH) / 2;
 
-    this.#ctx.strokeStyle = this.#isCalibrated
-      ? "rgba(56,189,248,0.4)"
-      : inBox
-        ? "#4ade80"
-        : "#fbbf24";
+    this.#ctx.strokeStyle =
+      this.#calPhase === "LOCKED"
+        ? "rgba(56,189,248,0.4)"
+        : inBox
+          ? "#4ade80"
+          : "#fbbf24";
     this.#ctx.lineWidth = 3;
     this.#ctx.strokeRect(boxX, boxY, boxW, boxH);
 
-    if (!this.#isCalibrated && progress > 0) {
+    if (this.#calPhase !== "LOCKED" && progress > 0) {
       this.#ctx.fillStyle = "#4ade80";
       this.#ctx.fillRect(boxX, boxY - 6, boxW * progress, 4);
     }
   }
 
   #drawOverlay(landmarks, inBox) {
-    this.#drawStanceBox(inBox, Math.min(1, this.#autoCalibrateTimerMs / 1400));
+    const holdTarget = this.#calPhase === "STEP_1_FRONT" ? 1200 : 1300;
+    this.#drawStanceBox(
+      inBox,
+      Math.min(1, this.#autoCalibrateTimerMs / holdTarget),
+    );
 
     // Shoulder line (Cyan)
     this.#ctx.strokeStyle = "#38bdf8";
@@ -659,7 +818,21 @@ export class PhoneVisionController {
     );
     this.#ctx.stroke();
 
-    // Individual wrist dots (Left = Green, Right = Magenta) so you can see both hands tracked
+    // Highlight lead shoulder anchor in cyan-white ring
+    const leadShoulder = this.#isLeftHanded ? landmarks[12] : landmarks[11];
+    this.#ctx.strokeStyle = "#ffffff";
+    this.#ctx.lineWidth = 2;
+    this.#ctx.beginPath();
+    this.#ctx.arc(
+      leadShoulder.x * this.#canvas.width,
+      leadShoulder.y * this.#canvas.height,
+      6,
+      0,
+      2 * Math.PI,
+    );
+    this.#ctx.stroke();
+
+    // Wrist dots (Left = Green, Right = Magenta)
     this.#ctx.fillStyle = "#4ade80";
     this.#ctx.beginPath();
     this.#ctx.arc(
