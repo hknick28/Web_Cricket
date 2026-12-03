@@ -500,6 +500,24 @@ export class PhoneVisionController {
       y: leftWristNorm.y * leadWeight + rightWristNorm.y * (1 - leadWeight),
     };
 
+    // Check if hands are settled near the calibrated Step 2 guard position
+    const isStill = frameDisplacement < 0.015;
+    const distFromGuard = this.#stanceNeutral
+      ? Math.hypot(
+          this.#smoothAlpha - this.#stanceNeutral.alpha,
+          this.#smoothBeta - this.#stanceNeutral.beta,
+        )
+      : 0;
+    const inGuard = distFromGuard < 28; // Within ~28° of neutral guard
+
+    if (isLocked && currentGameState === game_state.PLAYING) {
+      window.dispatchEvent(
+        new CustomEvent("wc:stance_telemetry", {
+          detail: { isStill, inGuard },
+        }),
+      );
+    }
+
     const sign = this.#isLeftHanded ? -1 : 1;
     const wristVectorX = (rw.x - lw.x) * sign;
     const wristVectorY = rw.y - lw.y;

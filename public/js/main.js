@@ -69,7 +69,16 @@ document.getElementById("castModeBtn")?.addEventListener("click", async () => {
 
 document.getElementById("calibrateBtn")?.addEventListener("click", () => {});
 
+// helper function to clear the stance gate state when restarting or exiting the game
+function clearStanceGateState() {
+  awaitingBatterStance = false;
+  stanceHoldMs = 0;
+  lastStanceTick = 0;
+  updateGameStancePrompt(false);
+}
+
 document.getElementById("restartBtn")?.addEventListener("click", () => {
+  clearStanceGateState();
   resetGame();
   setGameState(game_state.PLAYING);
   const modal = document.getElementById("gameOverModal");
@@ -77,6 +86,7 @@ document.getElementById("restartBtn")?.addEventListener("click", () => {
 });
 
 document.getElementById("exitBtn")?.addEventListener("click", () => {
+  clearStanceGateState();
   resetGame();
   matchStarted = false;
   waitingForPreGameCalibration = false;
@@ -169,5 +179,72 @@ async function loadCalibrationProfiles() {
     );
   }
 }
+
+// make sure batter is ready for the next ball
+let awaitingBatterStance = false;
+let stanceHoldMs = 0;
+let lastStanceTick = 0;
+const STANCE_HOLD_REQUIRED_MS = 2500;
+
+function updateGameStancePrompt(visible, text = "", color = "#fbbf24") {
+  const statusEl = document.getElementById("hudStatus");
+  if (!statusEl) return;
+  if (!visible) {
+    statusEl.style.display = "none";
+    return;
+  }
+  statusEl.style.display = "block";
+  statusEl.style.color = color;
+  statusEl.innerText = text;
+}
+
+window.addEventListener("wc:await_batter_stance", () => {
+  if (currentGameState !== game_state.PLAYING) return;
+  awaitingBatterStance = true;
+  stanceHoldMs = 0;
+  lastStanceTick = performance.now();
+  updateGameStancePrompt(true, "GET INTO YOUR BATTING STANCE...", "#fbbf24");
+});
+
+function handleStanceTelemetry({ isStill, inGuard }) {
+  if (!awaitingBatterStance || currentGameState !== game_state.PLAYING) return;
+
+  const now = performance.now();
+  const dt = Math.min(150, Math.max(0, now - lastStanceTick));
+  lastStanceTick = now;
+
+  if (isStill && inGuard) {
+    stanceHoldMs += dt;
+    const pct = Math.min(
+      100,
+      Math.round((stanceHoldMs / STANCE_HOLD_REQUIRED_MS) * 100),
+    );
+    updateGameStancePrompt(
+      true,
+      `HOLD STANCE FOR NEXT BALL... ${pct}%`,
+      "#4ade80",
+    );
+
+    if (stanceHoldMs >= STANCE_HOLD_REQUIRED_MS) {
+      awaitingBatterStance = false;
+      stanceHoldMs = 0;
+      updateGameStancePrompt(true, "BOWLER RUNNING IN!", "#38bdf8");
+      setTimeout(() => updateGameStancePrompt(false), 700);
+      Ball.instance.releaseStanceGate();
+    }
+  } else {
+    stanceHoldMs = 0;
+    updateGameStancePrompt(
+      true,
+      inGuard ? "HOLD STILL IN YOUR GUARD..." : "RETURN TO BATTING STANCE...",
+      "#fbbf24",
+    );
+  }
+}
+
+window.addEventListener("wc:stance_telemetry", (e) =>
+  handleStanceTelemetry(e.detail),
+);
+socket.on("stance_telemetry", (data) => handleStanceTelemetry(data));
 
 loadCalibrationProfiles();

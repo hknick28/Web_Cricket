@@ -42,6 +42,7 @@ export class Ball {
   #boundaryRadius = 65; // 65m boundaries
 
   #outcomeHandled;
+  #waitingForStance = false;
 
   #preBallDelay; // seconds to wait before ball is released
 
@@ -118,6 +119,10 @@ export class Ball {
     this.#beenHit = hit;
   }
 
+  get hit() {
+    return this.#beenHit;
+  }
+
   get x() {
     return this.#xPos;
   }
@@ -169,8 +174,15 @@ export class Ball {
     scene.add(this.#mesh);
   }
 
+  // Called by main.js once the batter holds their ready stance for 2.5s
+  releaseStanceGate() {
+    this.#waitingForStance = false;
+    this.#preBallDelay = Ball.#preBallDelaySeconds;
+    Bat.instance.reset();
+  }
+
   //reset ball after delivery
-  reset() {
+  reset(waitForStance = false) {
     this.#xPos = this.releaseX;
     this.#yPos = this.releaseY;
     this.#zPos = this.releaseZ;
@@ -189,6 +201,7 @@ export class Ball {
     this.speed = this.#bowler.speed;
     this.#hasBounced = false;
     this.#outcomeHandled = false;
+    this.#waitingForStance = waitForStance;
 
     this.#preBallDelay = Ball.#preBallDelaySeconds;
   }
@@ -198,6 +211,13 @@ export class Ball {
     if (this.#beenHit) {
       this.#hitUpdate(deltaTime);
     } else {
+      // Hold at release point until batter holds stance for 2.5s
+      if (this.#waitingForStance) {
+        if (this.#mesh)
+          this.#mesh.position.set(this.#xPos, this.#yPos, this.#zPos);
+        return;
+      }
+
       if (this.#preBallDelay > 0) {
         this.#preBallDelay -= deltaTime;
         this.#mesh.position.set(this.#xPos, this.#yPos, this.#zPos);
@@ -320,7 +340,9 @@ export class Ball {
     UIManager.instance.updateHUD(Player.instance.runs, Player.instance.balls);
     await UIManager.instance.showShotOverlay(runs);
 
-    this.reset();
+    // Park ball at release point and prompt batter to get into stance before next delivery
+    this.reset(true);
     Bat.instance.reset();
+    window.dispatchEvent(new CustomEvent("wc:await_batter_stance"));
   }
 }

@@ -105,6 +105,14 @@ export class Bat {
   }
 
   checkSwing(ball, speed, swingData) {
+    const statusEl = document.getElementById("hudStatus");
+    if (
+      statusEl &&
+      statusEl.style.display === "block" &&
+      statusEl.innerText.includes("STANCE")
+    ) {
+      return; // Ignore bat movement while batter is resetting into stance
+    }
     const ballZ = ball.mesh ? ball.mesh.position.z : ball.z;
     const distFromCrease = ballZ - this.#hitOrigin.z;
 

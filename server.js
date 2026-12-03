@@ -52,6 +52,10 @@ io.on("connection", (socket) => {
       console.error("❌ Failed to save calibration file:", error);
     }
   });
+
+  socket.on("stance_telemetry", (data) => {
+    socket.broadcast.emit("stance_telemetry", data);
+  });
 });
 
 // Start the server on port 3000

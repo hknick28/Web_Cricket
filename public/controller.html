@@ -496,6 +496,18 @@
             SMOOTHING_FACTOR * rawGamma + (1 - SMOOTHING_FACTOR) * smoothGamma;
         }
 
+        //feed stance info to server.js for stance gate logic
+        if (isCalibrated && calibratedNeutral) {
+          const isStill = frameDisplacement < 0.015;
+          const distFromGuard = Math.hypot(
+            smoothAlpha - calibratedNeutral.alpha,
+            smoothBeta - calibratedNeutral.beta,
+          );
+          const inGuard = distFromGuard < 28; // Within ~28° of calibrated batting guard
+
+          socket.emit("stance_telemetry", { isStill, inGuard });
+        }
+
         const dtSeconds = Math.max(0.008, dtMs / 1000);
         const dAlpha = smoothAlpha - prevAlpha;
         const dBeta = smoothBeta - prevBeta;
